@@ -47,6 +47,7 @@ pub fn restore_world(world: &mut PhysicsWorld, snapshot: &PhysicsSnapshot) -> us
         impulse_joints,
         multibody_joints,
         soft_bodies,
+        fragments,
         ccd_solver: _,
     } = restored;
     world.gravity = gravity;
@@ -59,6 +60,7 @@ pub fn restore_world(world: &mut PhysicsWorld, snapshot: &PhysicsSnapshot) -> us
     world.impulse_joints = impulse_joints;
     world.multibody_joints = multibody_joints;
     world.soft_bodies = soft_bodies;
+    world.fragments = fragments;
     timestep_id
 }
 

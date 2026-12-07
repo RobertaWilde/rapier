@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid72967",
+  "B": "/home/dev/feedback/uid72967",
+  "sha": "e563eeef0bf9f94f1f63902b89a7dceba866cadd",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "dimforge",
+    "repo": "rapier",
+    "sha": "e563eeef0bf9f94f1f63902b89a7dceba866cadd"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "rapier",
+    "cloneUrl": "https://github.com/RobertaWilde/rapier.git"
+  },
+  "at": "2026-12-07T16:01:27.694Z"
+}

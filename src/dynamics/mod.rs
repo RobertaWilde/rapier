@@ -26,6 +26,8 @@ pub(crate) use self::solver::StagedIslandSolver;
 pub use parry::mass_properties::MassProperties;
 
 #[cfg(feature = "alloc")]
+pub use self::fracture::*;
+#[cfg(feature = "alloc")]
 pub use self::rigid_body::{RigidBody, RigidBodyBuilder};
 #[cfg(feature = "alloc")]
 pub use self::rigid_body_set::{BodyPair, RigidBodySet};
@@ -37,6 +39,8 @@ pub use self::soft_body::*;
 #[cfg(feature = "alloc")]
 mod ccd;
 mod coefficient_combine_rule;
+#[cfg(feature = "alloc")]
+mod fracture;
 mod integration_parameters;
 #[cfg(feature = "alloc")]
 mod island_manager;
