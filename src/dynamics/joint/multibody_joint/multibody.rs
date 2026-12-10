@@ -91,10 +91,19 @@ pub struct MultibodyDofCoupling {
 }
 
 /// An articulated body simulated using the reduced-coordinates approach.
-#[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
+///
+/// Serialization only stores the state fields (links, generalized velocities and per-dof
+/// parameters). Restoring a `PhysicsWorld` rebuilds the jacobians and mass matrices (at the
+/// restored configuration, so they differ from the original's until the next step); a
+/// `MultibodyJointSet` restored alone leaves them empty until its first step (see
+/// [`MultibodyJointSet::rebuild_derived_data`](crate::dynamics::MultibodyJointSet::rebuild_derived_data)).
+#[cfg_attr(
+    feature = "serde-serialize",
+    derive(Serialize, Deserialize),
+    serde(remote = "Self")
+)]
 #[derive(Clone, Debug)]
 pub struct Multibody {
-    // TODO: serialization: skip the workspace fields.
     pub(crate) links: MultibodyLinkVec,
     pub(crate) velocities: DVector,
     pub(crate) damping: DVector,
@@ -104,18 +113,27 @@ pub struct Multibody {
     pub(crate) frictions: DVector,
     pub(crate) accelerations: DVector,
 
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
     body_jacobians: Vec<Jacobian<Real>>,
     // NOTE: the mass matrices are dimensioned based on the non-kinematic degrees of
     //       freedoms only. The `Self::augmented_mass_permutation` sequence can be used to
     //       move dofs from/to a format that matches the augmented mass.
     // TODO: use sparse matrices?
+    #[cfg_attr(feature = "serde-serialize", serde(skip, default = "empty_matrix"))]
     augmented_mass: DMatrix<Real>,
+    #[cfg_attr(feature = "serde-serialize", serde(skip, default = "empty_lu"))]
     inv_augmented_mass: LU<Real, Dyn, Dyn>,
     // The indexing sequence for moving all kinematics degrees of
     // freedoms to the end of the generalized coordinates vector.
+    #[cfg_attr(
+        feature = "serde-serialize",
+        serde(skip, default = "IndexSequence::new")
+    )]
     augmented_mass_indices: IndexSequence,
 
+    #[cfg_attr(feature = "serde-serialize", serde(skip, default = "empty_matrix"))]
     acc_augmented_mass: DMatrix<Real>,
+    #[cfg_attr(feature = "serde-serialize", serde(skip, default = "empty_lu"))]
     acc_inv_augmented_mass: LU<Real, Dyn, Dyn>,
 
     ndofs: usize,
@@ -130,10 +148,62 @@ pub struct Multibody {
     /*
      * Workspaces.
      */
+    #[cfg_attr(
+        feature = "serde-serialize",
+        serde(skip, default = "MultibodyWorkspace::new")
+    )]
     workspace: MultibodyWorkspace,
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
     coriolis_v: Vec<OMatrix<Real, Dim, Dyn>>,
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
     coriolis_w: Vec<OMatrix<Real, AngDim, Dyn>>,
+    #[cfg_attr(feature = "serde-serialize", serde(skip, default = "empty_jacobian"))]
     i_coriolis_dt: Jacobian<Real>,
+}
+
+#[cfg(feature = "serde-serialize")]
+fn empty_matrix() -> DMatrix<Real> {
+    DMatrix::zeros(0, 0)
+}
+
+#[cfg(feature = "serde-serialize")]
+fn empty_lu() -> LU<Real, Dyn, Dyn> {
+    LU::new(DMatrix::zeros(0, 0))
+}
+
+#[cfg(feature = "serde-serialize")]
+fn empty_jacobian() -> Jacobian<Real> {
+    Jacobian::zeros(0)
+}
+
+#[cfg(feature = "serde-serialize")]
+impl serde::Serialize for Multibody {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Multibody::serialize(self, serializer)
+    }
+}
+
+/// Rejects dof counts that disagree with the links, so corrupted bytes cannot size the rebuilt
+/// matrices.
+#[cfg(feature = "serde-serialize")]
+impl<'de> serde::Deserialize<'de> for Multibody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let multibody = Multibody::deserialize(deserializer)?;
+        let link_ndofs: usize = multibody.links.iter().map(|l| l.joint().ndofs()).sum();
+        let per_dof = [
+            &multibody.velocities,
+            &multibody.damping,
+            &multibody.armature,
+            &multibody.frictions,
+            &multibody.accelerations,
+        ];
+        if multibody.ndofs != link_ndofs || per_dof.iter().any(|v| v.len() != link_ndofs) {
+            return Err(serde::de::Error::custom(
+                "multibody dof count inconsistent with its links",
+            ));
+        }
+        Ok(multibody)
+    }
 }
 impl Default for Multibody {
     fn default() -> Self {
@@ -530,6 +600,11 @@ impl Multibody {
             return; // Nothing to do.
         }
 
+        // The workspace is not serialized; re-size it after a restore.
+        if self.workspace.accs.len() != self.links.len() {
+            self.workspace.resize(self.links.len(), self.ndofs);
+        }
+
         self.accelerations.fill(0.0);
 
         // If there is significant movement, the semi-implicit coriolis term
@@ -766,6 +841,13 @@ impl Multibody {
     }
 
     fn update_body_jacobians(&mut self) {
+        // The jacobians are not serialized; re-populate the vector after a restore
+        // (the per-link guard below then sizes each entry).
+        if self.body_jacobians.len() != self.links.len() {
+            self.body_jacobians
+                .resize_with(self.links.len(), || Jacobian::zeros(0));
+        }
+
         for i in 0..self.links.len() {
             let link = &self.links[i];
 
@@ -814,6 +896,13 @@ impl Multibody {
                 link_j_v.gemm(1.0, &shift_tr, &link_j_w, 1.0);
             }
         }
+    }
+
+    /// Recomputes the body jacobians and mass matrices from the links, writing nothing else.
+    #[cfg(feature = "serde-serialize")]
+    pub(crate) fn rebuild_derived_data(&mut self, dt: Real, bodies: &RigidBodySet) {
+        self.update_body_jacobians();
+        self.update_mass_matrix(dt, bodies);
     }
 
     pub(crate) fn update_mass_matrix(&mut self, dt: Real, bodies: &RigidBodySet) {
@@ -1865,6 +1954,30 @@ mod test {
         RigidBodySet, SoftBodySet,
     };
     use na::{DVector, RowDVector};
+
+    /// A dof count disagreeing with the links fails to decode instead of sizing the rebuild.
+    #[cfg(feature = "serde-serialize")]
+    #[test]
+    fn inconsistent_dof_counts_are_rejected() {
+        let mut bodies = RigidBodySet::new();
+        let mut joints = MultibodyJointSet::new();
+        let a = bodies.insert(RigidBodyBuilder::dynamic());
+        let b = bodies.insert(RigidBodyBuilder::dynamic());
+        #[cfg(feature = "dim2")]
+        let joint = RevoluteJoint::new();
+        #[cfg(feature = "dim3")]
+        let joint = RevoluteJoint::new(Vector::X);
+        let handle = joints.insert(a, b, joint, true).unwrap();
+        let (multibody, _) = joints.get_mut(handle).unwrap();
+
+        let bytes = bincode::serialize(&*multibody).unwrap();
+        let decoded: super::Multibody = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(decoded.ndofs(), multibody.ndofs());
+
+        multibody.ndofs = 1 << 40;
+        let bytes = bincode::serialize(&*multibody).unwrap();
+        assert!(bincode::deserialize::<super::Multibody>(&bytes).is_err());
+    }
 
     #[test]
     fn test_multibody_append() {

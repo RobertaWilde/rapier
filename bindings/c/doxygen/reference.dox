@@ -111,7 +111,8 @@ Check LastStatus after both calls. Arrays may grow between calls if the applicat
 mutates the source. Returned counts use the declared element type; some geometry
 outputs are flattened scalar indices, explicitly documented by that function.
 String-copy functions count bytes including the terminating NUL. ByteView is an
-exception: it borrows snapshot storage directly until FreeBytes, with no copy.
+exception: it borrows snapshot, delta or tick storage directly until FreeBytes, with
+no copy.
 */
 
 /** @page snapshots Snapshots
@@ -120,10 +121,74 @@ Release the owner with FreeBytes after copying or consuming it.
 DeserializeWorld creates a new owned world. DeserializeRigidState is a separate
 importer for legacy Rust testbed rigid-state snapshots. Only load trusted
 snapshots produced by the identical Rapier build. Snapshots are not a durable interchange format.
+Snapshot bytes start with a 16-byte header: a magic, a format version, the dimension,
+and the scalar size. DeserializeWorld reports INVALID_ARGUMENT when it does not match
+this build; the format version changed after v0.36, so v0.36 snapshots are rejected.
+Snapshots are limited to 256 MiB, header included: SerializeWorld reports INVALID_ARGUMENT
+for a world whose snapshot would be larger, so every snapshot it returns can be restored.
 
 Old handles still point to the original world. Discard them and enumerate handles
 from the restored world. Configure any thread pool and external callback/user
 state again; application-owned state is not reconstructed automatically.
+
+@section snapshot_deltas Snapshot deltas
+Deltas replicate a world by sending only what changed since a state the receiver
+acknowledged. The sender calls EnableChangeTracking once, then SerializeWorldDelta with
+the tick bytes the receiver last acknowledged, or a zero count (with any pointer, NULL
+included) for a full delta. The returned WorldDelta holds owned delta bytes and the tick
+bytes the receiver reaches once it applied them; release both with FreeBytes. The
+receiver passes the delta bytes to ApplyWorldDelta, which patches its world in place and
+returns owned tick bytes to send back as its acknowledgement.
+
+Baselines are strict: ApplyWorldDelta only accepts an incremental delta built against the
+state the receiver holds, which is the tick of the last delta it applied or the tick
+declared with SetDeltaBaseline. Step and DetectCollisions clear a receiver's baseline,
+and a new world has none, so both need a full delta first. Other local edits of a
+receiver are not detected: resynchronize it with a full delta. A full delta resets
+the receiver before patching it, so it applies to any world.
+
+Bootstrap a receiver with a full delta applied to any world, such as a new empty one, or
+from a snapshot: the sender calls ChangeTick right before SerializeWorld and sends both,
+and the receiver calls DeserializeWorld then SetDeltaBaseline with that tick. ChangeTick
+returns owned tick bytes (release with FreeBytes) without building a delta. Each receiver
+may lag behind: the sender can produce a delta against any tick that receiver acknowledged.
+A receiver that applied every delta from its baseline keeps simulating identically to the
+sender. It also serializes byte-identically,
+except when composite shapes are in contact in a build without `enhanced-determinism` (the
+default), where contact workspaces may be serialized in another order.
+Handles keep referring to the patched world; entities a delta removed report INVALID_HANDLE.
+Replicated entities keep the sender's index and generation, so a receiver addresses one by
+building a handle from the index and generation the sender sent, with the receiver's own
+world pointer (handles are checked against the world they carry, and a stale generation
+reports INVALID_HANDLE), or by enumerating handles such as with RigidBodyHandles.
+A full delta replaces every entity of the receiver: apply it to an empty world or a replica
+of the same sender. On a non-empty world built independently, an old handle may stay valid
+but name a different entity of the sender.
+Snapshots do not include change tracking, and restarting it invalidates every issued tick.
+
+Deltas and ticks carry a versioned header like snapshots, with the same 256 MiB limit
+(header included) and the same trust requirement: only apply trusted bytes produced by the
+identical Rapier build. The checks catch damaged headers and bytes that do not decode, but a
+corrupted delta that still decodes may apply and make a later Step fail with PANIC.
+A NULL pointer with a nonzero count reports NULL_POINTER, and bytes with an incompatible
+header or truncated bytes report INVALID_ARGUMENT.
+SerializeWorldDelta and ChangeTick report UNSUPPORTED while change tracking is disabled.
+
+BASELINE_MISMATCH means the bytes are well formed but name the wrong baseline: the
+receiver needs resynchronizing, the bytes are not corrupt. SerializeWorldDelta reports it
+for tick bytes from another world or tracking session, or too old (more than 2^31 ticks
+were issued since): produce a full delta instead.
+ApplyWorldDelta reports it for a delta built against a baseline the receiver does not
+hold (it was stepped, or never declared that baseline), or referencing a shape the receiver
+does not hold, without changing the world.
+
+ApplyWorldDelta reports INVALID_ARGUMENT for bytes that do not decode (incompatible header,
+truncated, trailing bytes, or inconsistent content such as a multibody whose degrees of
+freedom disagree with its links), without changing the world. It reports DELTA_INCONSISTENT
+when the patch itself finds the decoded delta inconsistent with the world: the world may then
+be partially patched, so resynchronize it with a full delta, or a snapshot and
+SetDeltaBaseline. Only the inconsistencies the patch checks are reported. LastError names the
+cause.
 */
 
 /** @defgroup errors ABI and errors
@@ -131,7 +196,7 @@ Build identity, layout checks, status codes, and thread-local diagnostics.
 See @ref api_errors for the return-value convention.
 */
 /** @defgroup worlds Worlds and stepping
-Create a world, configure integration, step, and serialize it.
+Create a world, configure integration, step, and serialize it or its changes.
 Setters change the named setting for subsequent operations.
 */
 /** @defgroup math Math and array types
@@ -183,8 +248,10 @@ world's inserted entities. Visual pointers borrow the loaded MJCF robot.
 */
 /** @defgroup cpp C++ ownership helpers
 `rapier.hpp` supplies unique_ptr-based Owner aliases and small value factories.
-Keep owners alive while using their handles. `check` throws on non-OK status;
-callers with exceptions disabled should use the C API and status checks directly.
+Keep owners alive while using their handles. `check` throws `rapier::Error` (a
+std::runtime_error whose `status()` is the failing code) on non-OK status, as do the
+snapshot-delta helpers such as `serialize_world_delta` and `apply_world_delta`.
+Callers with exceptions disabled should use the C API and status checks directly.
 Deleters cannot report failures: destroy owners only when no operation is active.
 */
 /** @example falling_ball.c

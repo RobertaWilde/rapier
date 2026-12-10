@@ -1,4 +1,5 @@
 import {
+    RawAppliedDelta,
     RawBroadPhase,
     RawCCDSolver,
     RawColliderSet,
@@ -239,11 +240,180 @@ export class World {
     /**
      * Creates a new physics world from a snapshot.
      *
-     * This new physics world will be an identical copy of the snapshoted physics world.
+     * This new physics world will be an identical copy of the snapshoted physics world. To
+     * apply snapshot deltas to it, call `setDeltaBaseline` with the sender's `changeTick()`
+     * taken right before the snapshot.
      */
     public static restoreSnapshot(data: Uint8Array): World {
         let deser = new SerializationPipeline();
         return deser.deserializeAll(data);
+    }
+
+    /**
+     * Starts recording which parts of this world change, so `takeDelta` can serialize only
+     * what changed since a state a receiver acknowledged.
+     *
+     * Restarting it invalidates every tick issued before: receivers must then be bootstrapped
+     * again with a full delta.
+     */
+    public enableChangeTracking() {
+        this.serializationPipeline.enableChangeTracking(
+            ...this.deltaComponents(),
+        );
+    }
+
+    /**
+     * Stops recording changes (see `enableChangeTracking`), and frees the change records.
+     * Ticks issued before are invalidated.
+     */
+    public disableChangeTracking() {
+        this.serializationPipeline.disableChangeTracking(
+            ...this.deltaComponents(),
+        );
+    }
+
+    /**
+     * A tick naming the current state of this world, without building a delta. Requires
+     * `enableChangeTracking`.
+     *
+     * Send it along with a `takeSnapshot()` taken right after: the receiver restores the
+     * snapshot with `World.restoreSnapshot`, then calls `setDeltaBaseline(tick)`, and can
+     * apply the deltas `takeDelta(tick)` produces.
+     *
+     * Throws a `SnapshotDeltaError` of kind `"tracking_disabled"` if change tracking is
+     * disabled.
+     *
+     * @returns The serialized tick, an opaque byte array.
+     */
+    public changeTick(): Uint8Array {
+        return this.serializationPipeline.changeTick(...this.deltaComponents());
+    }
+
+    /**
+     * Declares that this world holds the sender's state at `tick`, a tick returned by the
+     * sender's `changeTick()` right before the snapshot this world was restored from. Deltas
+     * produced against `tick` can then be applied with `applyDelta`.
+     *
+     * Throws a `SnapshotDeltaError` of kind `"invalid_bytes"` if `tick` is not a tick serialized
+     * by this rapier.js build.
+     */
+    public setDeltaBaseline(tick: Uint8Array) {
+        this.serializationPipeline.setDeltaBaseline(
+            ...this.deltaComponents(),
+            tick,
+        );
+    }
+
+    /**
+     * Takes a snapshot delta of this world: the changes made since the state identified by
+     * `since`, a tick a receiver acknowledged. Requires `enableChangeTracking`.
+     *
+     * Bootstrap a receiver with a full delta (no `since`) applied to an empty world, or with a
+     * snapshot taken right after `changeTick()` and `setDeltaBaseline`. The receiver then
+     * acknowledges each delta with the tick `applyDelta` returns, and the next delta is taken
+     * against the last acknowledged tick, so a lost delta is included again in the next one.
+     * A receiver that applied every delta since its baseline keeps simulating identically, with
+     * the same `takeSnapshot()` bytes (only with the deterministic builds when composite shapes,
+     * like compounds or soft bodies, are in contact).
+     *
+     * Deltas and ticks are only readable by the same rapier.js build (same package and version).
+     *
+     * Throws a `SnapshotDeltaError` of kind `"tracking_disabled"`, `"unknown_baseline"` (send a
+     * full delta instead) or `"invalid_bytes"`, see `SnapshotDeltaErrorKind`.
+     *
+     * @param since - The last tick acknowledged by the receiver. Omit it, or pass an empty
+     *                array, for the whole state.
+     * @returns The serialized delta to send, and the tick the receiver is at once it applied it.
+     *          Both are opaque byte arrays.
+     */
+    public takeDelta(since?: Uint8Array): {
+        delta: Uint8Array;
+        tick: Uint8Array;
+    } {
+        return this.serializationPipeline.takeDelta(
+            ...this.deltaComponents(),
+            since,
+        );
+    }
+
+    /**
+     * Applies a snapshot delta produced by the `takeDelta` of another world, and returns the
+     * tick to send back to that world to acknowledge this state. Only apply deltas from a
+     * trusted sender running the same rapier.js build (see `SnapshotDeltaErrorKind`).
+     *
+     * An incremental delta requires this world to hold its baseline: the target of the last
+     * delta applied, or the tick given to `setDeltaBaseline`, without being stepped since.
+     * Other local edits are not detected: resynchronize with a full delta. A full delta replaces
+     * the whole world and should target an empty world or a replica of the same sender: wrappers
+     * whose handle also names an object of the sender are kept, so on an independent world an
+     * old handle may name a different object.
+     *
+     * The gravity, integration parameters and wrappers follow the patch; only the colliders whose
+     * shape may have changed drop their cached `shape`.
+     *
+     * Throws a `SnapshotDeltaError` (see `SnapshotDeltaErrorKind`). Only a `"malformed"` delta
+     * may leave the world partially patched (its wrappers follow the patched part): apply a full
+     * delta to recover. Every other error leaves the world untouched.
+     */
+    public applyDelta(delta: Uint8Array): Uint8Array {
+        return this.serializationPipeline.applyDelta(
+            delta,
+            ...this.deltaComponents(),
+            (gravity) => {
+                this.gravity = gravity;
+            },
+            (changes) => this.syncWrappersAfterDelta(changes),
+        );
+    }
+
+    private deltaComponents(): [
+        Vector,
+        IntegrationParameters,
+        IslandManager,
+        BroadPhase,
+        NarrowPhase,
+        RigidBodySet,
+        ColliderSet,
+        SoftBodySet,
+        ImpulseJointSet,
+        MultibodyJointSet,
+    ] {
+        return [
+            this.gravity,
+            this.integrationParameters,
+            this.islands,
+            this.broadPhase,
+            this.narrowPhase,
+            this.bodies,
+            this.colliders,
+            this.softBodies,
+            this.impulseJoints,
+            this.multibodyJoints,
+        ];
+    }
+
+    /**
+     * Updates the JavaScript wrappers of the bodies, colliders, joints and soft bodies the
+     * applied delta added, removed or modified, as reported by the engine.
+     */
+    private syncWrappersAfterDelta(changes: RawAppliedDelta) {
+        // Unmap first: a removed object's index may have been reused by an added one.
+        this.bodies.unmapHandles(changes.bodiesRemoved);
+        this.colliders.unmapHandles(changes.collidersRemoved);
+        this.impulseJoints.unmapHandles(changes.impulseJointsRemoved);
+        this.multibodyJoints.unmapHandles(changes.multibodyJointsRemoved);
+        this.softBodies.unmapHandles(changes.softBodiesRemoved);
+        this.bodies.mapHandles(changes.bodiesAdded, this.colliders);
+        this.colliders.mapHandles(changes.collidersAdded, this.bodies);
+        this.impulseJoints.mapHandles(changes.impulseJointsAdded, this.bodies);
+        this.multibodyJoints.mapHandles(changes.multibodyJointsAdded);
+        this.softBodies.mapHandles(
+            changes.softBodiesAdded,
+            this.bodies,
+            this.colliders,
+        );
+        this.colliders.refreshParents(changes.collidersReparented, this.bodies);
+        this.colliders.clearShapeCaches(changes.collidersReshaped);
     }
 
     /**

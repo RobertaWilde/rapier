@@ -3,7 +3,7 @@
 //! This module adds extra `#[pymethods]` blocks (enabled by pyo3's
 //! `multiple-pymethods` feature) to attach `to_bytes`, `from_bytes`, and
 //! `__reduce__` to the relevant pyclasses, plus `snapshot`, `restore`,
-//! `snapshot_json`, and `restore_json` to `PhysicsWorld`.
+//! `snapshot_json`, `restore_json` and the snapshot-delta methods to `PhysicsWorld`.
 //!
 //! The implementations rely on rapier being compiled with `serde-serialize`,
 //! which the `rapier-py-3d` cdylib enables in its Cargo.toml.
@@ -341,7 +341,10 @@ impl ColliderSet {
         let payload = crate::bincode::serialize(inner).map_err(crate::serde_io::bincode_err)?;
         Ok(crate::serde_io::bytes_to_py(
             py,
-            &crate::serde_io::wrap_bincode(payload),
+            &crate::serde_io::wrap_bincode_versioned(
+                crate::serde_io::versions::JOINT_AND_COLLIDER_SETS,
+                payload,
+            ),
         ))
     }
 
@@ -349,7 +352,10 @@ impl ColliderSet {
     #[staticmethod]
     fn from_bytes(blob: &Bound<'_, PyBytes>) -> PyResult<Self> {
         let buf = blob.as_bytes();
-        let body = crate::serde_io::unwrap_bincode(buf)?;
+        let body = crate::serde_io::unwrap_bincode_versioned(
+            buf,
+            crate::serde_io::versions::JOINT_AND_COLLIDER_SETS,
+        )?;
         let inner = crate::bincode::deserialize(body).map_err(crate::serde_io::bincode_err)?;
         Ok((ColliderSet)(inner))
     }
@@ -374,7 +380,10 @@ impl ImpulseJointSet {
         let payload = crate::bincode::serialize(inner).map_err(crate::serde_io::bincode_err)?;
         Ok(crate::serde_io::bytes_to_py(
             py,
-            &crate::serde_io::wrap_bincode(payload),
+            &crate::serde_io::wrap_bincode_versioned(
+                crate::serde_io::versions::JOINT_AND_COLLIDER_SETS,
+                payload,
+            ),
         ))
     }
 
@@ -382,7 +391,10 @@ impl ImpulseJointSet {
     #[staticmethod]
     fn from_bytes(blob: &Bound<'_, PyBytes>) -> PyResult<Self> {
         let buf = blob.as_bytes();
-        let body = crate::serde_io::unwrap_bincode(buf)?;
+        let body = crate::serde_io::unwrap_bincode_versioned(
+            buf,
+            crate::serde_io::versions::JOINT_AND_COLLIDER_SETS,
+        )?;
         let inner = crate::bincode::deserialize(body).map_err(crate::serde_io::bincode_err)?;
         Ok((ImpulseJointSet)(inner))
     }
@@ -407,7 +419,10 @@ impl MultibodyJointSet {
         let payload = crate::bincode::serialize(inner).map_err(crate::serde_io::bincode_err)?;
         Ok(crate::serde_io::bytes_to_py(
             py,
-            &crate::serde_io::wrap_bincode(payload),
+            &crate::serde_io::wrap_bincode_versioned(
+                crate::serde_io::versions::JOINT_AND_COLLIDER_SETS,
+                payload,
+            ),
         ))
     }
 
@@ -415,7 +430,10 @@ impl MultibodyJointSet {
     #[staticmethod]
     fn from_bytes(blob: &Bound<'_, PyBytes>) -> PyResult<Self> {
         let buf = blob.as_bytes();
-        let body = crate::serde_io::unwrap_bincode(buf)?;
+        let body = crate::serde_io::unwrap_bincode_versioned(
+            buf,
+            crate::serde_io::versions::JOINT_AND_COLLIDER_SETS,
+        )?;
         let inner = crate::bincode::deserialize(body).map_err(crate::serde_io::bincode_err)?;
         Ok(MultibodyJointSet::wrap(inner))
     }
@@ -542,7 +560,7 @@ impl BroadPhaseBvh {
         let payload = crate::bincode::serialize(inner).map_err(crate::serde_io::bincode_err)?;
         Ok(crate::serde_io::bytes_to_py(
             py,
-            &crate::serde_io::wrap_bincode(payload),
+            &crate::serde_io::wrap_bincode_versioned(crate::serde_io::versions::PHASES, payload),
         ))
     }
 
@@ -550,7 +568,8 @@ impl BroadPhaseBvh {
     #[staticmethod]
     fn from_bytes(blob: &Bound<'_, PyBytes>) -> PyResult<Self> {
         let buf = blob.as_bytes();
-        let body = crate::serde_io::unwrap_bincode(buf)?;
+        let body =
+            crate::serde_io::unwrap_bincode_versioned(buf, crate::serde_io::versions::PHASES)?;
         let inner = crate::bincode::deserialize(body).map_err(crate::serde_io::bincode_err)?;
         Ok((BroadPhaseBvh)(inner))
     }
@@ -575,7 +594,7 @@ impl NarrowPhase {
         let payload = crate::bincode::serialize(inner).map_err(crate::serde_io::bincode_err)?;
         Ok(crate::serde_io::bytes_to_py(
             py,
-            &crate::serde_io::wrap_bincode(payload),
+            &crate::serde_io::wrap_bincode_versioned(crate::serde_io::versions::PHASES, payload),
         ))
     }
 
@@ -583,7 +602,8 @@ impl NarrowPhase {
     #[staticmethod]
     fn from_bytes(blob: &Bound<'_, PyBytes>) -> PyResult<Self> {
         let buf = blob.as_bytes();
-        let body = crate::serde_io::unwrap_bincode(buf)?;
+        let body =
+            crate::serde_io::unwrap_bincode_versioned(buf, crate::serde_io::versions::PHASES)?;
         let inner = crate::bincode::deserialize(body).map_err(crate::serde_io::bincode_err)?;
         Ok((NarrowPhase)(inner))
     }
@@ -1530,6 +1550,26 @@ type _PhysicsWorldOwned = (
     rapier::dynamics::SoftBodySet,
 );
 
+/// Rebuilds the derived state deserialization leaves empty, so a restored world is readable
+/// before its first step.
+fn rebuild_derived_state(parts: &mut crate::pipeline::PhysicsWorldParts) {
+    let g = parts.gravity;
+    let mut gravity = rapier::math::Vector::new(g.x, g.y, g.z);
+    rapier::pipeline::WorldComponentsMut {
+        gravity: &mut gravity,
+        integration_parameters: &mut parts.integration_parameters,
+        islands: &mut parts.islands,
+        broad_phase: &mut parts.broad_phase,
+        narrow_phase: &mut parts.narrow_phase,
+        bodies: &mut parts.bodies,
+        colliders: &mut parts.colliders,
+        impulse_joints: &mut parts.impulse_joints,
+        multibody_joints: &mut parts.multibody_joints,
+        soft_bodies: &mut parts.soft_bodies,
+    }
+    .rebuild_derived_state();
+}
+
 #[pymethods]
 impl PhysicsWorld {
     /// Take a snapshot of the world's physical state.
@@ -1568,7 +1608,7 @@ impl PhysicsWorld {
         let payload = crate::bincode::serialize(&tup).map_err(crate::serde_io::bincode_err)?;
         Ok(crate::serde_io::bytes_to_py(
             py,
-            &crate::serde_io::wrap_bincode(payload),
+            &crate::serde_io::wrap_bincode_versioned(crate::serde_io::versions::WORLD, payload),
         ))
     }
 
@@ -1576,11 +1616,12 @@ impl PhysicsWorld {
     #[staticmethod]
     fn restore(py: Python<'_>, blob: &Bound<'_, PyBytes>) -> PyResult<Py<PhysicsWorld>> {
         let buf = blob.as_bytes();
-        let body = crate::serde_io::unwrap_bincode(buf)?;
+        let body =
+            crate::serde_io::unwrap_bincode_versioned(buf, crate::serde_io::versions::WORLD)?;
         let owned: _PhysicsWorldOwned =
             crate::bincode::deserialize(body).map_err(crate::serde_io::bincode_err)?;
         let (bs, cs, ijs, mjs, bps, nps, isl, ccd, ip, g, sbs) = owned;
-        let parts = crate::pipeline::PhysicsWorldParts {
+        let mut parts = crate::pipeline::PhysicsWorldParts {
             bodies: bs,
             colliders: cs,
             impulse_joints: ijs,
@@ -1593,6 +1634,7 @@ impl PhysicsWorld {
             gravity: g,
             soft_bodies: sbs,
         };
+        rebuild_derived_state(&mut parts);
         Py::new(py, PhysicsWorld::from_parts(py, parts, false)?)
     }
 
@@ -1638,7 +1680,7 @@ impl PhysicsWorld {
         let owned: _PhysicsWorldOwned =
             crate::serde_json::from_value(payload).map_err(crate::serde_io::json_err)?;
         let (bs, cs, ijs, mjs, bps, nps, isl, ccd, ip, g, sbs) = owned;
-        let parts = crate::pipeline::PhysicsWorldParts {
+        let mut parts = crate::pipeline::PhysicsWorldParts {
             bodies: bs,
             colliders: cs,
             impulse_joints: ijs,
@@ -1651,6 +1693,7 @@ impl PhysicsWorld {
             gravity: g,
             soft_bodies: sbs,
         };
+        rebuild_derived_state(&mut parts);
         Py::new(py, PhysicsWorld::from_parts(py, parts, false)?)
     }
 
@@ -1662,5 +1705,314 @@ impl PhysicsWorld {
             .getattr("restore")?
             .unbind();
         Ok((ctor, (blob,)))
+    }
+}
+
+// ============================================================
+// PhysicsWorld: snapshot deltas.
+//
+// Deltas and ticks travel as bincode blobs of rapier's `WorldDelta` / `WorldChangeTick`
+// headed by `RPYD` / `RPYT`, produced through `WorldComponentsMut`.
+// ============================================================
+
+/// Converts a rapier delta error into a Python `DeltaError` with a `kind` attribute.
+fn delta_err(py: Python<'_>, e: rapier::data::DeltaError) -> PyErr {
+    use rapier::data::DeltaError as E;
+    let kind = match e {
+        E::TrackingDisabled => "tracking_disabled",
+        E::UnknownBaseline => "unknown_baseline",
+        E::BaselineMismatch => "baseline_mismatch",
+        E::Malformed => "malformed",
+        E::MissingShape => "missing_shape",
+    };
+    let err = crate::errors::DeltaError::new_err(e.to_string());
+    // Setting an attribute on a fresh exception instance cannot fail in practice.
+    let _ = err.value_bound(py).setattr("kind", kind);
+    err
+}
+
+/// Largest delta or tick blob accepted, header included.
+///
+/// The encoder caps the payload at `MAX_DELTA_BYTES - HEADER_SIZE` and the decoder checks the
+/// whole blob against `MAX_DELTA_BYTES`, so every blob this module writes is accepted on decode.
+const MAX_DELTA_BYTES: usize = 256 * 1024 * 1024;
+/// Largest bincode payload of a delta or tick blob (the blob minus its header).
+const MAX_DELTA_PAYLOAD_BYTES: usize = MAX_DELTA_BYTES - crate::serde_io::HEADER_SIZE;
+
+/// Encodes a delta or tick blob of `kind`, with the options and size limit of `delta_from_py`.
+///
+/// Like `bincode::serialize`, a limited size pass runs first, then the payload is written
+/// straight into the Python bytes object, so no intermediate copy of the payload exists.
+fn delta_to_py<'py, T: serde::Serialize>(
+    py: Python<'py>,
+    kind: crate::serde_io::BlobKind,
+    value: &T,
+) -> PyResult<Bound<'py, PyBytes>> {
+    use crate::bincode::Options;
+    let options = crate::bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_DELTA_PAYLOAD_BYTES as u64);
+    let payload_len = options.serialized_size(value).map_err(|e| match *e {
+        crate::bincode::ErrorKind::SizeLimit => {
+            crate::errors::SerializationError::new_err(format!(
+                "encoded {} exceeds the 256 MiB limit (header included) accepted on decode",
+                kind.name()
+            ))
+        }
+        _ => crate::serde_io::bincode_err(e),
+    })? as usize;
+    let header = crate::serde_io::blob_header(kind);
+    PyBytes::new_bound_with(py, header.len() + payload_len, |buf| {
+        let (head, mut body) = buf.split_at_mut(header.len());
+        head.copy_from_slice(&header);
+        // The size pass already enforced the limit.
+        options
+            .with_no_limit()
+            .serialize_into(&mut body, value)
+            .map_err(crate::serde_io::bincode_err)?;
+        if !body.is_empty() {
+            return Err(crate::errors::SerializationError::new_err(format!(
+                "encoded {} is shorter than its computed size",
+                kind.name()
+            )));
+        }
+        Ok(())
+    })
+}
+
+/// The bytes of a delta or tick argument: `bytes`, or a copy of any other buffer-protocol
+/// object (`bytearray`, `memoryview`...).
+fn blob_bytes<'py>(blob: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
+    if let Ok(bytes) = blob.downcast::<PyBytes>() {
+        return Ok(bytes.clone());
+    }
+    let view = crate::pyo3::types::PyMemoryView::from_bound(blob)?;
+    Ok(view.call_method0("tobytes")?.downcast_into::<PyBytes>()?)
+}
+
+/// Decodes a delta or tick blob of `kind`, rejecting oversized blobs and trailing bytes.
+fn delta_from_py<T: serde::de::DeserializeOwned>(
+    blob: &Bound<'_, PyBytes>,
+    kind: crate::serde_io::BlobKind,
+) -> PyResult<T> {
+    use crate::bincode::Options;
+    let bytes = blob.as_bytes();
+    if bytes.len() > MAX_DELTA_BYTES {
+        return Err(crate::errors::SerializationError::new_err(format!(
+            "{} blob exceeds the 256 MiB limit (header included)",
+            kind.name()
+        )));
+    }
+    let body = crate::serde_io::unwrap_blob(bytes, kind)?;
+    crate::bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_DELTA_PAYLOAD_BYTES as u64)
+        .reject_trailing_bytes()
+        .deserialize(body)
+        .map_err(crate::serde_io::bincode_err)
+}
+
+impl PhysicsWorld {
+    fn gravity_vector(&self) -> rapier::math::Vector {
+        let g = self.gravity.0;
+        rapier::math::Vector::new(g.x, g.y, g.z)
+    }
+
+    /// Runs `f` on every component deltas cover, with `gravity` standing in for the world's.
+    fn with_components<R>(
+        &self,
+        py: Python<'_>,
+        gravity: &mut rapier::math::Vector,
+        f: impl FnOnce(&mut rapier::pipeline::WorldComponentsMut<'_>) -> R,
+    ) -> PyResult<R> {
+        let mut ip = crate::errors::try_borrow_mut(self.integration_parameters.bind(py))?;
+        let mut islands = crate::errors::try_borrow_mut(self.islands.bind(py))?;
+        let mut bp = crate::errors::try_borrow_mut(self.broad_phase.bind(py))?;
+        let mut np = crate::errors::try_borrow_mut(self.narrow_phase.bind(py))?;
+        let mut bodies = crate::errors::try_borrow_mut(self.bodies.bind(py))?;
+        let mut colliders = crate::errors::try_borrow_mut(self.colliders.bind(py))?;
+        let mut ij = crate::errors::try_borrow_mut(self.impulse_joints.bind(py))?;
+        let mut mj = crate::errors::try_borrow_mut(self.multibody_joints.bind(py))?;
+        let mut sb = crate::errors::try_borrow_mut(self.soft_bodies.bind(py))?;
+        let mut components = rapier::pipeline::WorldComponentsMut {
+            gravity,
+            integration_parameters: &mut ip.0,
+            islands: &mut islands.0,
+            broad_phase: &mut bp.0,
+            narrow_phase: &mut np.0,
+            bodies: &mut bodies.0,
+            colliders: &mut colliders.0,
+            impulse_joints: &mut ij.0,
+            multibody_joints: &mut mj.0,
+            soft_bodies: &mut sb.0,
+        };
+        Ok(f(&mut components))
+    }
+}
+
+#[pymethods]
+impl PhysicsWorld {
+    /// Start recording which parts of the world change, for :meth:`delta_since`.
+    ///
+    /// Call it on the sender before issuing the first tick (with :meth:`change_tick` or
+    /// ``delta_since(None)``). Calling it again restarts the record: every tick issued
+    /// before is then rejected by :meth:`delta_since`.
+    fn enable_change_tracking(&self, py: Python<'_>) -> PyResult<()> {
+        let mut g = self.gravity_vector();
+        self.with_components(py, &mut g, |c| c.enable_change_tracking())
+    }
+
+    /// Stop recording changes, and drop the record.
+    ///
+    /// :meth:`delta_since` raises :class:`DeltaError` until
+    /// :meth:`enable_change_tracking` is called again.
+    fn disable_change_tracking(&self, py: Python<'_>) -> PyResult<()> {
+        let mut g = self.gravity_vector();
+        self.with_components(py, &mut g, |c| c.disable_change_tracking())
+    }
+
+    /// A tick naming the world's current state, without building a delta.
+    ///
+    /// Call it right before taking a :meth:`snapshot` sent to a receiver: the receiver
+    /// restores the snapshot, then passes the tick to :meth:`set_delta_baseline`, and
+    /// the sender passes it to its next :meth:`delta_since`. Requires
+    /// :meth:`enable_change_tracking`.
+    ///
+    /// :returns: The tick, as opaque bytes.
+    /// :raises DeltaError: if change tracking is disabled (``kind ==
+    ///     "tracking_disabled"``).
+    fn change_tick<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let mut g = self.gravity_vector();
+        let tick = self
+            .with_components(py, &mut g, |c| c.change_tick())?
+            .map_err(|e| delta_err(py, e))?;
+        delta_to_py(py, crate::serde_io::BlobKind::Tick, &tick)
+    }
+
+    /// Declare that this world holds the sender's state at ``tick``, so deltas produced
+    /// from that tick can be applied.
+    ///
+    /// Call it on a world restored from a :meth:`snapshot` taken right after the sender's
+    /// :meth:`change_tick`. Stepping this world, or :meth:`detect_collisions`, clears the
+    /// baseline again; other local edits are not detected and require a full delta.
+    ///
+    /// :param tick: Bytes returned by the sender's :meth:`change_tick` (``bytes``, or any
+    ///     buffer such as ``bytearray`` or ``memoryview``).
+    /// :raises SerializationError: if ``tick`` is not a valid tick blob.
+    fn set_delta_baseline(&self, py: Python<'_>, tick: &Bound<'_, PyAny>) -> PyResult<()> {
+        let tick: rapier::pipeline::WorldChangeTick =
+            delta_from_py(&blob_bytes(tick)?, crate::serde_io::BlobKind::Tick)?;
+        let mut g = self.gravity_vector();
+        self.with_components(py, &mut g, |c| c.set_delta_baseline(tick))
+    }
+
+    /// The changes made to the world since a tick a receiver acknowledged.
+    ///
+    /// Requires :meth:`enable_change_tracking`. The returned delta, applied with
+    /// :meth:`apply_delta` to a receiver holding the state of ``since``, leaves it
+    /// simulating identically to this world. Its size follows what changed: roughly the
+    /// awake bodies, their colliders and contacts.
+    ///
+    /// Typical replication loop::
+    ///
+    ///     server.enable_change_tracking()
+    ///     delta, acked = server.delta_since(None)   # full state
+    ///     client = PhysicsWorld()
+    ///     client.apply_delta(delta)
+    ///     while True:
+    ///         server.step()
+    ///         delta, _ = server.delta_since(acked)   # sent to the client
+    ///         acked = client.apply_delta(delta)       # sent back to the server
+    ///
+    /// ``since`` can be any tick a receiver acknowledged, not only the last one, so a
+    /// receiver that missed deltas catches up with one delta from its own tick.
+    ///
+    /// :param since: A tick returned by this method, :meth:`change_tick` or
+    ///     :meth:`apply_delta` (``bytes``, or any buffer such as ``bytearray`` or
+    ///     ``memoryview``), or ``None`` or an empty buffer for the whole state (bootstraps a
+    ///     receiver).
+    /// :returns: ``(delta, tick)``: the delta bytes, and the tick (bytes) the receiver
+    ///     is at once it applied the delta. Both are opaque and can be sent over the
+    ///     network.
+    /// :raises DeltaError: if change tracking is disabled (``kind ==
+    ///     "tracking_disabled"``), or if ``since`` was not issued by this world since
+    ///     tracking was last enabled or is too old (``kind == "unknown_baseline"``: send a
+    ///     full state with ``since=None`` instead).
+    /// :raises SerializationError: if ``since`` is not a valid tick blob, or the delta would
+    ///     exceed the 256 MiB blob limit.
+    #[pyo3(signature = (since=None))]
+    fn delta_since<'py>(
+        &self,
+        py: Python<'py>,
+        since: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        let since = since.map(blob_bytes).transpose()?;
+        // An empty baseline is no baseline (a full delta), as in the C and TypeScript bindings.
+        let since: Option<rapier::pipeline::WorldChangeTick> = since
+            .filter(|t| !t.as_bytes().is_empty())
+            .map(|t| delta_from_py(&t, crate::serde_io::BlobKind::Tick))
+            .transpose()?;
+        let mut g = self.gravity_vector();
+        let (delta, tick) = self
+            .with_components(py, &mut g, |c| c.delta_since(since))?
+            .map_err(|e| delta_err(py, e))?;
+        Ok((
+            delta_to_py(py, crate::serde_io::BlobKind::Delta, &delta)?,
+            delta_to_py(py, crate::serde_io::BlobKind::Tick, &tick)?,
+        ))
+    }
+
+    /// Patch a delta produced by :meth:`delta_since` into this world.
+    ///
+    /// Only apply trusted deltas, produced by the same rapier build: the checks catch
+    /// corrupted headers and bytes that do not decode, but a corrupted delta that still
+    /// decodes may apply and make a later step panic (``PanicException``).
+    ///
+    /// An incremental delta requires this world to hold the delta's baseline: the target
+    /// of the last delta it applied, or the tick declared with :meth:`set_delta_baseline`,
+    /// and not stepped (nor :meth:`detect_collisions`) since. Other local edits of this world
+    /// are not detected: resynchronize it with a full delta. A full delta (``since=None``)
+    /// can be applied to a world in any state, e.g. a fresh ``PhysicsWorld()``: it resets the
+    /// world first. Change tracking is not needed on the receiver.
+    ///
+    /// Replicated objects keep the sender's handles: a handle received from the sender
+    /// (e.g. rebuilt with ``RigidBodyHandle.from_raw_parts``) names the same object here. A
+    /// full delta applied to a non-empty world built independently replaces its objects, so
+    /// one of its old handles may stay valid but name a different object: apply it to an
+    /// empty world or a replica of the same sender.
+    ///
+    /// :param delta: Bytes returned by :meth:`delta_since` (``bytes``, or any buffer such as
+    ///     ``bytearray`` or ``memoryview``).
+    /// :returns: The tick (bytes) to acknowledge to the sender, which passes it to its
+    ///     next :meth:`delta_since`.
+    /// :raises DeltaError: if this world does not hold the delta's baseline (``kind ==
+    ///     "baseline_mismatch"``), or lacks a shape the delta references (``"missing_shape"``),
+    ///     both checked before anything is written, or if the patch found the delta
+    ///     inconsistent with this world (``"malformed"``). Only ``"malformed"``, raised while
+    ///     patching, may leave the world partially patched: recover by applying a full delta.
+    ///     Not every inconsistency is detected (see above).
+    /// :raises SerializationError: if ``delta`` is not a valid delta blob (e.g. a tick
+    ///     or a snapshot), the world then being untouched. ``except SerializationError``
+    ///     also catches ``DeltaError``: check its ``kind`` for ``"malformed"``.
+    fn apply_delta<'py>(
+        &mut self,
+        py: Python<'py>,
+        delta: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let delta: rapier::pipeline::WorldDelta =
+            delta_from_py(&blob_bytes(delta)?, crate::serde_io::BlobKind::Delta)?;
+        let mut g = self.gravity_vector();
+        let result = self.with_components(py, &mut g, |c| c.apply_delta(delta))?;
+        // Gravity may already be patched when a later component fails, so keep it either way.
+        self.gravity = Vec3(crate::na::Vector3::new(g.x, g.y, g.z));
+        // Wake-ups queued by local joint edits are not part of the replicated state, so they
+        // go once anything was patched (only `Malformed` fails after patching started).
+        if matches!(result, Ok(_) | Err(rapier::data::DeltaError::Malformed)) {
+            crate::errors::try_borrow_mut(self.multibody_joints.bind(py))?
+                .1
+                .clear();
+        }
+        let tick = result.map_err(|e| delta_err(py, e))?;
+        delta_to_py(py, crate::serde_io::BlobKind::Tick, &tick)
     }
 }

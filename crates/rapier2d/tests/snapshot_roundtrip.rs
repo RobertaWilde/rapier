@@ -12,6 +12,8 @@
 //! otherwise.
 #![cfg(feature = "serde-serialize")]
 
+use rapier2d::data::{ChangeTick, Delta, SnapshotDelta};
+use rapier2d::pipeline::{WorldChangeTick, WorldDelta};
 use rapier2d::prelude::*;
 
 /// Serializes the world — what a user's save file holds: the simulation inputs plus the
@@ -432,5 +434,167 @@ fn replacing_the_pipeline_changes_nothing() {
         a.step();
         b.step();
         assert_same(step, &record(&a), &record(&b), "fresh pipeline");
+    }
+}
+
+/*
+ * Snapshot deltas: worlds and individual components are replicated into receivers through
+ * serialized deltas, which must leave each receiver byte-identical to the sender after every
+ * sync, and simulating identically afterwards.
+ */
+
+#[path = "../../rapier3d/tests/common/delta_replication.rs"]
+mod delta_replication;
+use delta_replication::check_delta_replication;
+
+#[test]
+fn delta_awake_pile() {
+    check_delta_replication("delta awake pile", pile(false), 30, 60, no_edits);
+}
+
+#[test]
+fn delta_sleeping_pile() {
+    let (max_delta, snapshot) =
+        check_delta_replication("delta sleeping pile", pile(true), 600, 60, no_edits);
+    // Only the permanent movers and their contacts change once the pile sleeps.
+    assert!(
+        max_delta * 10 < snapshot,
+        "a {max_delta}-byte delta for a {snapshot}-byte snapshot"
+    );
+}
+
+#[test]
+fn delta_structural_churn() {
+    check_delta_replication(
+        "delta structural churn",
+        pile(true),
+        20,
+        120,
+        |world, step, spawned| {
+            if step % 7 == 0 {
+                let rb = world.insert_body(
+                    RigidBodyBuilder::dynamic()
+                        .translation(Vector::new((step % 5) as Real - 2.0, 6.0)),
+                );
+                world.insert_collider(ColliderBuilder::ball(0.3), Some(rb));
+                spawned.push(rb);
+            }
+            if step % 11 == 0 && spawned.len() > 2 {
+                let rb = spawned.remove(0);
+                world.remove_body(rb);
+            }
+        },
+    );
+}
+
+#[test]
+fn delta_joints() {
+    let mut world = pile(true);
+    with_joints_and_sensor(&mut world);
+    let mut last =
+        world.insert_body(RigidBodyBuilder::dynamic().translation(Vector::new(6.0, 0.06)));
+    world.insert_collider(ColliderBuilder::cuboid(0.2, 0.05), Some(last));
+    for i in 1..6 {
+        let rb = world.insert_body(
+            RigidBodyBuilder::dynamic().translation(Vector::new(6.0 + i as Real * 0.4, 0.06)),
+        );
+        world.insert_collider(ColliderBuilder::cuboid(0.2, 0.05), Some(rb));
+        let joint = RevoluteJointBuilder::new()
+            .local_anchor1(Vector::new(0.2, 0.0))
+            .local_anchor2(Vector::new(-0.2, 0.0))
+            .build()
+            .data;
+        world.insert_multibody_joint(last, rb, joint);
+        last = rb;
+    }
+    check_delta_replication("delta joints", world, 10, 150, |world, step, _| {
+        let dynamic: Vec<_> = world
+            .bodies
+            .iter()
+            .filter(|(_, b)| b.is_dynamic())
+            .map(|(h, _)| h)
+            .collect();
+        if step % 23 == 4 {
+            let (a, b) = (dynamic[step % 10], dynamic[(step % 10) + 12]);
+            world.insert_impulse_joint(a, b, RevoluteJointBuilder::new().build().data);
+        }
+        if step % 37 == 11 {
+            let first = world.impulse_joints.iter().next().map(|(h, _)| h);
+            if let Some(h) = first {
+                world.remove_impulse_joint(h);
+            }
+        }
+    });
+}
+
+/// Byte equality needs `enhanced-determinism` here: parry serializes the soft surfaces'
+/// composite contact workspaces in hash-map order, which depends on the map's growth history,
+/// and a receiver rebuilds the maps of every pair it patches (the content is identical).
+#[cfg(feature = "enhanced-determinism")]
+#[test]
+fn delta_soft_bodies() {
+    let mut world = PhysicsWorld::new();
+    world.insert(
+        RigidBodyBuilder::fixed().translation(Vector::new(0.0, -0.5)),
+        ColliderBuilder::cuboid(20.0, 0.5),
+    );
+    world.insert_soft_body(SoftBodyBuilder::disk(Vector::new(0.0, 1.5), 1.0, 16));
+    world.insert_soft_body(
+        SoftBodyBuilder::rope(Vector::new(2.0, 2.0), Vector::new(4.0, 2.0), 10)
+            .pinned_particles([0]),
+    );
+    world.insert(
+        RigidBodyBuilder::dynamic().translation(Vector::new(0.0, 4.0)),
+        ColliderBuilder::cuboid(0.2, 0.2),
+    );
+    check_delta_replication("delta soft bodies", world, 5, 240, no_edits);
+}
+
+/// Fast rotating bullets over overlapping fixed targets: each candidate narrows the next one's
+/// CCD cast bound, so the sweep must not depend on the order of the broad-phase tree, which a
+/// restore rebuilds.
+#[test]
+fn ccd_bullets_over_overlapping_targets() {
+    let world = |seed: u32| {
+        let mut world = PhysicsWorld::new();
+        let heights: Vec<Real> = (0..30).map(|i| ((i as Real) * 0.7).sin() * 0.3).collect();
+        world.insert(
+            RigidBodyBuilder::fixed(),
+            ColliderBuilder::heightfield(heights, Vector::new(40.0, 1.0)),
+        );
+        let polyline: Vec<Vector> = (0..10)
+            .map(|i| Vector::new(-12.0 + i as Real * 2.5, 0.5 + (i % 3) as Real * 0.2))
+            .collect();
+        world.insert(
+            RigidBodyBuilder::fixed(),
+            ColliderBuilder::polyline(polyline, None),
+        );
+        for i in 0..8 {
+            world.insert(
+                RigidBodyBuilder::fixed().translation(Vector::new(
+                    -10.0 + 2.5 * i as Real,
+                    0.2 + 0.1 * (i % 2) as Real,
+                )),
+                ColliderBuilder::cuboid(1.0, 0.1),
+            );
+        }
+        for i in 0..24u32 {
+            let x = -10.0 + ((i * 7 + seed) % 24) as Real * 0.9;
+            world.insert(
+                RigidBodyBuilder::dynamic()
+                    .translation(Vector::new(x, 3.0 + (i % 4) as Real))
+                    .linvel(Vector::new(0.5 * (i % 5) as Real - 1.0, -60.0))
+                    .angvel(3.0 + i as Real)
+                    .ccd_enabled(true),
+                ColliderBuilder::capsule_y(0.3, 0.1).contact_skin(0.02),
+            );
+        }
+        world
+    };
+    for seed in 0..3 {
+        for before in [1, 2] {
+            check_roundtrip("ccd bullets", world(seed), before, 30, false, no_edits);
+        }
+        check_delta_replication("ccd bullets", world(seed), 1, 30, no_edits);
     }
 }

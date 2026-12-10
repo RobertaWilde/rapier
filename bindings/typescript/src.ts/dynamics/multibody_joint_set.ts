@@ -111,6 +111,30 @@ export class MultibodyJointSet {
     }
 
     /**
+     * Wraps the given joints, which the engine added (e.g. through an applied snapshot delta).
+     * @internal
+     */
+    public mapHandles(handles: Iterable<number>) {
+        for (const handle of handles) {
+            this.map.set(handle, MultibodyJoint.newTyped(this.raw, handle));
+        }
+    }
+
+    /**
+     * Drops the wrappers of the given joints, which the engine no longer holds (e.g. after an
+     * applied snapshot delta removed them).
+     * @internal
+     */
+    public unmapHandles(handles: Iterable<number>) {
+        for (const handle of handles) {
+            // The map ignores generations: keep a wrapper that already took the slot.
+            if (this.map.get(handle)?.handle === handle) {
+                this.map.delete(handle);
+            }
+        }
+    }
+
+    /**
      * The number of joints on this set.
      */
     public len(): number {

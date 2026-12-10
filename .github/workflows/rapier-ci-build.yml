@@ -57,6 +57,9 @@ jobs:
         run: cargo clippy -p rapier-examples-2d --features parallel
       - name: Clippy rapier3d examples (parallel)
         run: cargo clippy -p rapier-examples-3d --features parallel
+      # Needs `serde-serialize`, which bare clippy leaves off.
+      - name: Clippy rapier3d snapshot_size example
+        run: cargo clippy -p rapier3d --features serde-serialize --example snapshot_size
       - name: Clippy mjcf-rs
         run: cargo clippy -p mjcf-rs --all-targets --features msh
       - name: Clippy rapier3d-mjcf
@@ -154,6 +157,18 @@ jobs:
         run: cargo test -p rapier3d --release --features serde-serialize --test snapshot_roundtrip
       - name: Test snapshot round-trip (2D)
         run: cargo test -p rapier2d --release --features serde-serialize --test snapshot_roundtrip
+      - name: Test serde-gated unit tests
+        run: cargo test -p rapier3d -p rapier2d --release --features serde-serialize --lib
+      # The soft-body delta tests need insertion-ordered maps for byte-identical receivers.
+      - name: Test snapshot round-trip with enhanced determinism (3D)
+        run: cargo test -p rapier3d --release --features serde-serialize,enhanced-determinism --test snapshot_roundtrip
+      - name: Test snapshot round-trip with enhanced determinism (2D)
+        run: cargo test -p rapier2d --release --features serde-serialize,enhanced-determinism --test snapshot_roundtrip
+      # Debug build: checks that the passes writing without change stamps leave the data unchanged.
+      - name: Test snapshot deltas with unstamped-write validation (3D, parallel)
+        env:
+          RAPIER_DBG_VALIDATE: 1
+        run: cargo test -p rapier3d --features serde-serialize,parallel --test snapshot_roundtrip
       - name: Test single-worker deferred BVH
         run: cargo test -p rapier3d --release --features parallel --test single_worker_deferred_bvh
       # `unsync-callbacks` drops the `Sync` bound off the hooks/event traits; the test's

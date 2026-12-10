@@ -117,6 +117,11 @@ bitflags::bitflags! {
         const LOCAL_MASS_PROPERTIES = 1 << 6;
         /// Flag indicating that the rigid-body was enabled or disabled.
         const ENABLED_OR_DISABLED = 1 << 7;
+        /// Flag indicating that the center of mass moved in the rigid-body's local frame outside
+        /// of the pipeline (see [`RigidBody::recompute_mass_properties_from_colliders`]).
+        ///
+        /// [`RigidBody::recompute_mass_properties_from_colliders`]: crate::dynamics::RigidBody::recompute_mass_properties_from_colliders
+        const CENTER_OF_MASS = 1 << 8;
     }
 }
 
@@ -1254,8 +1259,13 @@ impl RigidBodyColliders {
             let mass_properties = co_mprops
                 .mass_properties(&**co_shape)
                 .transform_by(&co_parent.pos_wrt_parent);
+            let old_com = rb_mprops.local_mprops.local_com;
             rb_mprops.local_mprops += mass_properties;
             rb_mprops.update_world_mass_properties(rb_type, &rb_pos.position);
+            // Moved before the step sees it: flag it for the recycled contacts.
+            if rb_mprops.local_mprops.local_com != old_com {
+                rb_changes.insert(RigidBodyChanges::CENTER_OF_MASS);
+            }
         }
     }
 

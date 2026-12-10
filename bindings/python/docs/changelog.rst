@@ -7,6 +7,35 @@ release cadence. The authoritative changelog is the Cargo
 `Rapier repository
 <https://github.com/dimforge/rapier/blob/master/CHANGELOG.md>`_.
 
+Unreleased
+----------
+
+**Added**
+
+- Snapshot deltas: ``PhysicsWorld.enable_change_tracking``, ``disable_change_tracking``,
+  ``delta_since`` and ``apply_delta`` replicate a world by sending only what changed since a
+  state the receiver acknowledged. Deltas that cannot be produced or applied raise the new
+  ``DeltaError`` (a ``SerializationError`` subclass with a ``kind``); blobs that do not decode
+  raise a plain ``SerializationError``. ``change_tick`` and ``set_delta_baseline`` let a
+  receiver restored from a ``snapshot`` accept deltas from the tick taken right before it.
+  Deltas and ticks have their own blob magics (``RPYD`` and ``RPYT``, next to ``RPYS`` for
+  snapshots), so a blob of the wrong kind raises ``SerializationError`` naming both kinds. Delta
+  and tick blobs are limited to 256 MiB, header included, on both ends. The delta methods accept any buffer (``bytes``,
+  ``bytearray``, ``memoryview``...), and ``delta_since`` treats an empty tick like ``None``.
+
+**Changed**
+
+- The serialization format version of world snapshots (``snapshot``, ``snapshot_json`` and
+  ``PhysicsWorld`` pickles) and of ``ColliderSet``, ``ImpulseJointSet``, ``MultibodyJointSet``,
+  ``BroadPhaseBvh`` and ``NarrowPhase`` blobs is now 2: their blobs written by earlier releases
+  raise ``SerializationError`` instead of being misread. Versions are per kind: the other pickles
+  and ``to_bytes`` blobs (math types, bodies, colliders, joints, controllers...) keep version 1
+  and still load.
+- A world returned by ``PhysicsWorld.restore`` (or ``restore_json``, or unpickled) has its contact
+  normals, solver contacts and multibody jacobians rebuilt, so they can be read before the first step,
+  except the solver contacts of pairs whose body center of mass changed since their last update
+  (recomputed by that step).
+
 0.36.1 (4 October 2026)
 -----------------------
 

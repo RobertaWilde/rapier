@@ -1,3 +1,110 @@
+## Unreleased
+
+### Added
+
+- Snapshot deltas: serialize only what changed since an earlier state, for per-tick
+  replication (server-authoritative netcode, late joiners, relays). With change tracking
+  enabled, every component stamps the storage slots it writes; a delta carries only the
+  slots written after a baseline tick, so its cost follows what changed (roughly the awake
+  bodies and their contacts), not the size of the world. A receiver applying every delta from
+  its baseline keeps simulating identically, and serializes byte-identically to the sender
+  (with `enhanced-determinism` when composite shapes are in contact).
+  - `PhysicsWorld::{enable_change_tracking, enable_change_tracking_with_seed,
+    disable_change_tracking, change_tick, set_delta_baseline, delta_since, apply_delta}`,
+    with `WorldDelta` and `WorldChangeTick` (one tick per component, serializable for
+    acknowledgements), and `WorldComponentsMut` for components stored outside a
+    `PhysicsWorld`.
+  - The `SnapshotDelta` trait, with its `ChangeTick`, `Delta` and `DeltaError` types,
+    implemented by `RigidBodySet`, `ColliderSet`, `ImpulseJointSet`, `MultibodyJointSet`,
+    `IslandManager`, `BroadPhaseBvh`, `NarrowPhase` and `SoftBodySet` for users replicating
+    the components without `PhysicsWorld`.
+  - An incremental delta applies only to its baseline state: the target of the last delta
+    applied, or a tick declared with `set_delta_baseline` (after restoring a snapshot taken
+    right after `change_tick`). Stepping a receiver (with either pipeline) clears its
+    baseline; a full delta recovers it. Edits made on a receiver between steps are not
+    detected: send it a full delta after them.
+  - Deltas are serde types: serialize them with any format. Heavy shapes (meshes, hulls,
+    heightfields, compounds) are referenced by content and only sent when the receiver
+    cannot hold them yet.
+  - Baseline mismatches and missing shapes are reported before the receiver changes. Apply
+    deltas only from trusted senders: a corrupted delta that still decodes may make a later
+    step panic.
+  - The C, Python and TypeScript bindings expose world deltas.
+  - C bindings: `EnableChangeTracking`, `DisableChangeTracking`, `ChangeTick`,
+    `SetDeltaBaseline`, `SerializeWorldDelta` (returning a `WorldDelta` of owned delta and
+    tick bytes; a zero-count baseline requests a full delta) and `ApplyWorldDelta`, with the
+    statuses `BASELINE_MISMATCH = 9` (the world is untouched) and `DELTA_INCONSISTENT = 10`
+    (found while patching: resynchronize with a full delta). Bytes that do not decode still
+    report `INVALID_ARGUMENT`.
+  - C++ helpers (`rapier.hpp`): `rapier::check` throws `rapier::Error`, a
+    `std::runtime_error` exposing the failing `status()`; `rapier::Bytes` owns snapshot,
+    delta or tick bytes (`rapier::Snapshot` is now an alias of it), `rapier::WorldDelta` owns
+    both buffers of a `SerializeWorldDelta` result, and `change_tick`, `set_delta_baseline`,
+    `serialize_world_delta`, `apply_world_delta` and `bytes_view` wrap the delta API.
+  - A `ContactPair` serialized on its own stores replayable solver contacts compactly: they
+    are only recomputed within a `NarrowPhase`.
+- `NarrowPhase::rebuild_solver_contacts` and `MultibodyJointSet::rebuild_derived_data`:
+  rebuild the derived data snapshots no longer store. Restoring a `PhysicsWorld` runs both, so
+  it can be read before its first step (except the solver contacts of pairs whose body center of
+  mass changed since their last update, which that step recomputes); call them only for
+  components restored on their own.
+
+### Changed
+
+- Snapshots are much smaller (roughly −30% on contact-heavy scenes, more with shared
+  shapes), with the same byte-identical restore guarantees (which, as before, need
+  `enhanced-determinism` for composite shapes in contact, soft-body surfaces and edited
+  voxels, whose hash maps parry serializes in iteration order):
+  - collider shapes are interned by content, so N colliders over one shape serialize
+    it once (restoring also rebuilds the `Arc` sharing);
+  - solver contacts, contact lever arms, manifold normals, and the friction
+    warm-start basis are replayed after a restore instead of being stored (pairs
+    using `modify_solver_contacts` hooks, colliders attached away from their body's
+    origin, soft-body surfaces, and worlds with contact recycling disabled keep the
+    verbatim encoding);
+  - the multibody mass matrices, jacobians and workspaces are rebuilt after a
+    restore instead of being stored (at the restored configuration, so they differ from
+    the original's, computed one substep earlier, until the next step recomputes them);
+  - the broad-phase BVH is stored as its leaves and rebuilt on restore. As a side
+    effect, spatial-query iteration order (and the hit reported among equally distant
+    ones) after a restore may differ from the uninterrupted run (the pair set and
+    simulation results do not).
+- The serialization format changed: snapshots taken with previous versions cannot be
+  restored by this one.
+- Spawned broad-phase pairs are handed to the narrow phase in canonical collider-pair
+  order instead of tree-traversal order, which slightly changes contact ordering
+  (and therefore exact trajectories) compared to the previous version. Likewise, CCD
+  sweeps its broad-phase candidates in collider order, and pending joint wake-ups and
+  island joins run in handle order.
+- C bindings: the 16-byte snapshot header now stores a snapshot format version (2) where
+  v0.36 stored the ABI version (1), so `DeserializeWorld` rejects v0.36 snapshots with
+  `INVALID_ARGUMENT` instead of misreading them. Deltas (`RPRD`) and ticks (`RPRT`) use the
+  same versioned header with their own magic.
+- C bindings: `SerializeWorld` reports `INVALID_ARGUMENT` when the snapshot would exceed
+  256 MiB including its header (the limit applied to the payload alone, so a snapshot just
+  under it could be produced but not restored). Deltas and ticks share the limit.
+
+### Fixed
+
+- A snapshot taken between a joint insertion (or edit) and the next step no longer loses the
+  joint's pending island links.
+- Stopping a `RigidBodySet::iter_mut` / `ColliderSet::iter_mut` iteration early no longer
+  loses the modifications made before it.
+- Removing a collider releases the solver colors of its contact pairs (stale colors made
+  color overflow, and less parallelism, more likely).
+- The collision pipeline no longer accumulates contact-force-event flags of modified
+  colliders without bound.
+- A collider quarantined at the end of a step (non-finite AABB) has its disabling processed
+  by the next step.
+- Contact pairs no longer keep recycling solver anchors computed for an old center of mass
+  after a body's center of mass moves (additional mass properties, collider density, or
+  `RigidBody::recompute_mass_properties_from_colliders`, which now sets the new
+  `RigidBodyChanges::CENTER_OF_MASS` flag): the body's colliders get the new
+  `ColliderChanges::PARENT_CENTER_OF_MASS` flag and their pairs a full update, without waking
+  anything.
+- Turning `IntegrationParameters::contact_recycling` off drops the pairs' recycle states, so
+  turning it back on no longer measures drift from a stale pose.
+
 ## v0.36.1 (4 October 2026)
 
 ### Added

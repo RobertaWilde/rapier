@@ -1,5 +1,6 @@
 #include "rapier.hpp"
 #include <cassert>
+#include <cstring>
 #include <type_traits>
 
 int main() {
@@ -35,6 +36,48 @@ int main() {
         rapier::Snapshot snapshot(RAPIER_FN(SerializeWorld)(moved.get()));
         rapier::SoftBodyTearEvent tear;
         assert(shape && mesh && events && character && pid && snapshot);
+        // Bootstrap a replica with a full delta; it acknowledges the delta's tick.
+        rapier::check(RAPIER_FN(EnableChangeTracking)(moved.get()));
+        rapier::WorldDelta full = rapier::serialize_world_delta(moved.get());
+        auto replica = rapier::make_world();
+        rapier::Bytes acked = rapier::apply_world_delta(replica.get(), full.delta);
+        auto ackedTick = rapier::bytes_view(acked);
+        auto fullTick = rapier::bytes_view(full.tick);
+        assert(ackedTick.count == fullTick.count &&
+               std::memcmp(ackedTick.data, fullTick.data, fullTick.count) == 0);
+        // Incremental deltas start from the acknowledged tick, until the replica steps.
+        rapier::check(RAPIER_FN(Step)(moved.get(), nullptr, nullptr));
+        rapier::WorldDelta next = rapier::serialize_world_delta(moved.get(), acked);
+        acked = rapier::apply_world_delta(replica.get(), next.delta);
+        rapier::check(RAPIER_FN(Step)(moved.get(), nullptr, nullptr));
+        rapier::check(RAPIER_FN(Step)(replica.get(), nullptr, nullptr));
+        next = rapier::serialize_world_delta(moved.get(), acked);
+        RAPIER_TYPE(Status) mismatch = RAPIER_CONST(OK);
+        try {
+            rapier::apply_world_delta(replica.get(), next.delta);
+        } catch (const rapier::Error &error) {
+            mismatch = error.status();
+        }
+        assert(mismatch == RAPIER_CONST(BASELINE_MISMATCH));
+        // A full delta resynchronizes it; no acknowledged tick yet also asks for one.
+        rapier::Bytes noBaseline;
+        full = rapier::serialize_world_delta(moved.get(), noBaseline);
+        acked = rapier::apply_world_delta(replica.get(), full.delta);
+        // A replica restored from a snapshot declares the tick issued right before it.
+        rapier::Bytes tick = rapier::change_tick(moved.get());
+        rapier::Snapshot tracked(RAPIER_FN(SerializeWorld)(moved.get()));
+        auto trackedBytes = RAPIER_FN(Bytes_Data)(tracked.get());
+        rapier::World restored(
+            RAPIER_FN(DeserializeWorld)(trackedBytes.data, trackedBytes.count));
+        rapier::check(RAPIER_FN(LastStatus)());
+        rapier::set_delta_baseline(restored.get(), tick);
+        RAPIER_TYPE(Status) failed = RAPIER_CONST(OK);
+        try {
+            rapier::serialize_world_delta(nullptr);
+        } catch (const rapier::Error &error) {
+            failed = error.status();
+        }
+        assert(failed == RAPIER_CONST(NULL_POINTER));
         auto transferred = std::move(mesh);
         assert(transferred && !mesh);
 #if defined(RAPIER_DIM3)

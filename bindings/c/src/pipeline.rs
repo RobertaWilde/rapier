@@ -1281,8 +1281,8 @@ pub unsafe extern "C" fn rpr_detect_collisions(
 /// Immutable owned byte buffer. Release with the matching FreeBytes function.
 /// @ingroup worlds
 pub struct RprBytes(Vec<u8>);
-/// Borrow snapshot bytes without copying; valid until rpr_free_bytes. Never free the returned data
-/// pointer.
+/// Borrow snapshot, delta or tick bytes without copying; valid until rpr_free_bytes. Never free
+/// the returned data pointer.
 /// @ingroup worlds
 #[rapier_export(bytes)]
 pub unsafe extern "C" fn rpr_bytes_data(bytes: *const RprBytes) -> RprByteView {
@@ -1299,8 +1299,8 @@ pub unsafe extern "C" fn rpr_bytes_data(bytes: *const RprBytes) -> RprByteView {
         })
     })
 }
-/// Release an owned snapshot byte buffer. NULL is allowed. Do not pass borrowed pointers or free
-/// the object twice.
+/// Release an owned snapshot, delta or tick byte buffer. NULL is allowed. Do not pass borrowed
+/// pointers or free the object twice.
 /// @ingroup worlds
 #[rapier_export]
 pub unsafe extern "C" fn rpr_free_bytes(bytes: *mut RprBytes) -> RprStatus {
@@ -1312,25 +1312,135 @@ pub unsafe extern "C" fn rpr_free_bytes(bytes: *mut RprBytes) -> RprStatus {
         Ok(())
     })
 }
-// Wire format: magic, then little-endian u32 ABI, dimension, and scalar size.
+// Wire format: magic, then little-endian u32 format version, dimension, and scalar size.
 // The distinct magic prevents interpreting the old six-byte header as this format.
 const SNAPSHOT_HEADER_LEN: usize = 16;
+// Bump whenever the serialized layout changes; v0.36 wrote 1 (then the ABI version) here.
+const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+// Snapshots, deltas, and ticks use distinct magics, so one is never read as another.
+const SNAPSHOT_MAGIC: &[u8; 4] = b"RPRS";
+const DELTA_MAGIC: &[u8; 4] = b"RPRD";
+const TICK_MAGIC: &[u8; 4] = b"RPRT";
+// Largest blob accepted, header included; encoding caps the payload so every output decodes.
+const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+const MAX_SNAPSHOT_PAYLOAD: u64 = (MAX_SNAPSHOT_BYTES - SNAPSHOT_HEADER_LEN) as u64;
 
-fn snapshot_header(abi_version: u32) -> [u8; SNAPSHOT_HEADER_LEN] {
+fn wire_header(magic: &[u8; 4], format_version: u32) -> [u8; SNAPSHOT_HEADER_LEN] {
     let build = rpr_build_info();
     let mut header = [0; SNAPSHOT_HEADER_LEN];
-    header[..4].copy_from_slice(b"RPRS");
-    header[4..8].copy_from_slice(&abi_version.to_le_bytes());
+    header[..4].copy_from_slice(magic);
+    header[4..8].copy_from_slice(&format_version.to_le_bytes());
     header[8..12].copy_from_slice(&build.dimension.to_le_bytes());
     header[12..16].copy_from_slice(&build.real_size.to_le_bytes());
     header
 }
 
+#[cfg(test)]
+fn snapshot_header(format_version: u32) -> [u8; SNAPSHOT_HEADER_LEN] {
+    wire_header(SNAPSHOT_MAGIC, format_version)
+}
+
 fn snapshot_options() -> impl Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .with_limit(256 * 1024 * 1024)
+        .with_limit(MAX_SNAPSHOT_PAYLOAD)
         .reject_trailing_bytes()
+}
+
+/// Serializes `value` behind the `magic` header of this build.
+fn encode_wire(magic: &[u8; 4], value: &impl serde::Serialize) -> Result<Vec<u8>> {
+    let mut bytes = wire_header(magic, SNAPSHOT_FORMAT_VERSION).to_vec();
+    bytes.extend(
+        snapshot_options()
+            .serialize(value)
+            .map_err(|e| invalid(e.to_string()))?,
+    );
+    Ok(bytes)
+}
+
+/// Checks the size and `magic` header of `count` bytes at `data`, then deserializes them.
+unsafe fn decode_wire<T: serde::de::DeserializeOwned>(
+    magic: &[u8; 4],
+    what: &str,
+    data: *const u8,
+    count: usize,
+) -> Result<T> {
+    ensure(
+        count <= MAX_SNAPSHOT_BYTES,
+        &format!("{what} exceeds 256 MiB"),
+    )?;
+    let bytes = unsafe { input(data, count)? };
+    let found = bytes.get(..4).and_then(wire_kind);
+    if let (Some(expected), Some(found)) = (wire_kind(magic), found) {
+        ensure(
+            expected == found,
+            &format!("expected a {expected}, got a {found}"),
+        )?;
+    }
+    ensure(
+        bytes.starts_with(&wire_header(magic, SNAPSHOT_FORMAT_VERSION)),
+        &format!("incompatible {what}"),
+    )?;
+    snapshot_options()
+        .deserialize(&bytes[SNAPSHOT_HEADER_LEN..])
+        .map_err(|e| invalid(format!("{what}: {e}")))
+}
+
+/// Names the blob kind of a known wire magic.
+fn wire_kind(magic: &[u8]) -> Option<&'static str> {
+    match magic {
+        m if m == SNAPSHOT_MAGIC => Some("snapshot"),
+        m if m == DELTA_MAGIC => Some("delta"),
+        m if m == TICK_MAGIC => Some("tick"),
+        _ => None,
+    }
+}
+
+fn owned_bytes(bytes: Vec<u8>) -> *mut RprBytes {
+    Box::into_raw(Box::new(RprBytes(bytes)))
+}
+
+/// Decodes baseline tick bytes; a zero count (with any pointer, e.g. an empty vector's data())
+/// is no baseline.
+unsafe fn decode_tick(data: *const u8, count: usize) -> Result<Option<WorldChangeTick>> {
+    if count == 0 {
+        return Ok(None);
+    }
+    unsafe { decode_wire(TICK_MAGIC, "snapshot tick", data, count).map(Some) }
+}
+
+/// UNSUPPORTED without change tracking, BASELINE_MISMATCH for the errors detected before any
+/// write, and DELTA_INCONSISTENT for a delta found inconsistent while patching.
+fn delta_error(error: rapier::data::DeltaError) -> (RprStatus, String) {
+    use rapier::data::DeltaError;
+    let (status, message) = match error {
+        DeltaError::TrackingDisabled => (
+            RPR_UNSUPPORTED,
+            "change tracking is not enabled on this world",
+        ),
+        DeltaError::UnknownBaseline => (
+            RPR_BASELINE_MISMATCH,
+            "the baseline tick was not issued by this world's change tracking, or is too old; \
+             produce a full delta (zero-length baseline) instead",
+        ),
+        DeltaError::BaselineMismatch => (
+            RPR_BASELINE_MISMATCH,
+            "this world does not hold the delta's baseline (it was stepped, or never declared \
+             that baseline); resynchronize it with a full delta",
+        ),
+        DeltaError::Malformed => (
+            RPR_DELTA_INCONSISTENT,
+            "the snapshot delta is inconsistent with this world, which may be partially patched; \
+             resynchronize it with a full delta",
+        ),
+        // Checked before any write: the world lacks state the delta's baseline holds.
+        DeltaError::MissingShape => (
+            RPR_BASELINE_MISMATCH,
+            "the delta references a shape this world does not hold, so it does not hold the \
+             delta's baseline; resynchronize it with a full delta",
+        ),
+    };
+    (status, message.into())
 }
 /// Return owned snapshot bytes; release them with rpr_free_bytes. See @ref snapshots for
 /// restoration and handle lifetimes.
@@ -1345,13 +1455,8 @@ pub unsafe extern "C" fn rpr_serialize_world(world: *const RprWorld) -> *mut Rpr
             let world: *const RprPhysicsWorld = raw;
 
             out_ptr(out)?;
-            let mut bytes = snapshot_header(RPR_ABI_VERSION).to_vec();
-            bytes.extend(
-                snapshot_options()
-                    .serialize(&get(world)?.0)
-                    .map_err(|e| invalid(e.to_string()))?,
-            );
-            output(out, Box::into_raw(Box::new(RprBytes(bytes))))
+            let bytes = encode_wire(SNAPSHOT_MAGIC, &get(world)?.0)?;
+            output(out, owned_bytes(bytes))
         })
     })
 }
@@ -1364,19 +1469,120 @@ pub unsafe extern "C" fn rpr_deserialize_world(data: *const u8, count: usize) ->
     ffi_value(|out: *mut *mut RprWorld| {
         ffi(|| unsafe {
             out_ptr(out)?;
-            ensure(count <= 256 * 1024 * 1024, "snapshot exceeds 256 MiB")?;
-            let bytes = input(data, count)?;
-            ensure(
-                bytes.starts_with(&snapshot_header(RPR_ABI_VERSION)),
-                "incompatible snapshot",
-            )?;
-            let world = snapshot_options()
-                .deserialize(&bytes[SNAPSHOT_HEADER_LEN..])
-                .map_err(|e| invalid(e.to_string()))?;
+            // Deserializing a PhysicsWorld also rebuilds its derived state.
+            let world = decode_wire(SNAPSHOT_MAGIC, "snapshot", data, count)?;
             output(
                 out,
                 Box::into_raw(Box::new(RprWorld::new(RprPhysicsWorld(world)))),
             )
+        })
+    })
+}
+
+/// Start recording which parts of the world change, for rpr_serialize_world_delta. Restarting
+/// it invalidates every tick issued before; see @ref snapshot_deltas.
+/// @ingroup worlds
+#[rapier_export]
+pub unsafe extern "C" fn rpr_enable_change_tracking(world: *mut RprWorld) -> RprStatus {
+    ffi(|| unsafe {
+        let access = get(world)?.write()?;
+        (*access.raw()).0.enable_change_tracking();
+        Ok(())
+    })
+}
+
+/// Stop recording changes and drop the recorded state, invalidating every issued tick; see
+/// @ref snapshot_deltas.
+/// @ingroup worlds
+#[rapier_export]
+pub unsafe extern "C" fn rpr_disable_change_tracking(world: *mut RprWorld) -> RprStatus {
+    ffi(|| unsafe {
+        let access = get(world)?.write()?;
+        (*access.raw()).0.disable_change_tracking();
+        Ok(())
+    })
+}
+
+/// Return owned bytes of a tick naming the world's current state, without building a delta
+/// (release with rpr_free_bytes; NULL on failure). Call it right before rpr_serialize_world to
+/// bootstrap a receiver from that snapshot; see @ref snapshot_deltas.
+/// @ingroup worlds
+#[rapier_export]
+pub unsafe extern "C" fn rpr_change_tick(world: *mut RprWorld) -> *mut RprBytes {
+    ffi_value(|out: *mut *mut RprBytes| {
+        ffi(|| unsafe {
+            out_ptr(out)?;
+            let access = get(world)?.write()?;
+            let tick = (*access.raw()).0.change_tick().map_err(delta_error)?;
+            output(out, owned_bytes(encode_wire(TICK_MAGIC, &tick)?))
+        })
+    })
+}
+
+/// Declare that this world holds the sender's state at the `tick` bytes (from
+/// rpr_change_tick), so incremental deltas from that tick can be applied to it. See
+/// @ref snapshot_deltas.
+/// @ingroup worlds
+#[rapier_export]
+pub unsafe extern "C" fn rpr_set_delta_baseline(
+    world: *mut RprWorld,
+    tick: *const u8,
+    tick_count: usize,
+) -> RprStatus {
+    ffi(|| unsafe {
+        let access = get(world)?.write()?;
+        let tick = decode_wire(TICK_MAGIC, "snapshot tick", tick, tick_count)?;
+        (*access.raw()).0.set_delta_baseline(tick);
+        Ok(())
+    })
+}
+
+/// Return owned bytes of the changes since the `since` tick bytes (since_count 0, with any pointer:
+/// the full state), and of the tick a receiver reaches once it applied them. Release both with
+/// rpr_free_bytes; both are NULL on failure. See @ref snapshot_deltas for the error codes.
+/// @ingroup worlds
+#[rapier_export]
+pub unsafe extern "C" fn rpr_serialize_world_delta(
+    world: *mut RprWorld,
+    since: *const u8,
+    since_count: usize,
+) -> RprWorldDelta {
+    ffi_value(|out: *mut RprWorldDelta| {
+        ffi(|| unsafe {
+            out_ptr(out)?;
+            let access = get(world)?.write()?;
+            let since = decode_tick(since, since_count)?;
+            let (delta, tick) = (*access.raw()).0.delta_since(since).map_err(delta_error)?;
+            let delta = encode_wire(DELTA_MAGIC, &delta)?;
+            let tick = encode_wire(TICK_MAGIC, &tick)?;
+            output(
+                out,
+                RprWorldDelta {
+                    delta: owned_bytes(delta),
+                    tick: owned_bytes(tick),
+                },
+            )
+        })
+    })
+}
+
+/// Apply only trusted delta bytes from the identical Rapier build, and return owned bytes of the
+/// tick to acknowledge to the sender (release with rpr_free_bytes; NULL on failure). See
+/// @ref snapshot_deltas for the baseline this world must hold and for recovery after a failure.
+/// @ingroup worlds
+#[rapier_export]
+pub unsafe extern "C" fn rpr_apply_world_delta(
+    world: *mut RprWorld,
+    data: *const u8,
+    count: usize,
+) -> *mut RprBytes {
+    ffi_value(|out: *mut *mut RprBytes| {
+        ffi(|| unsafe {
+            out_ptr(out)?;
+            let access = get(world)?.write()?;
+            let delta: WorldDelta = decode_wire(DELTA_MAGIC, "snapshot delta", data, count)?;
+            let tick = (*access.raw()).0.apply_delta(delta).map_err(delta_error)?;
+            output(out, owned_bytes(encode_wire(TICK_MAGIC, &tick)?))
         })
     })
 }
@@ -2339,12 +2545,12 @@ pub unsafe extern "C" fn rpr_deserialize_rigid_state(
         }
         ffi(|| unsafe {
             out_ptr(out)?;
-            ensure(count <= 256 * 1024 * 1024, "snapshot exceeds 256 MiB")?;
+            ensure(count <= MAX_SNAPSHOT_BYTES, "snapshot exceeds 256 MiB")?;
             let bytes = input(data, count)?;
             let state: PhysicsState = bincode::DefaultOptions::new()
                 .with_fixint_encoding()
                 .allow_trailing_bytes()
-                .with_limit(256 * 1024 * 1024)
+                .with_limit(MAX_SNAPSHOT_BYTES as u64)
                 .deserialize(bytes)
                 .map_err(|e| invalid(e.to_string()))?;
             let mut world = PhysicsWorld::new();
@@ -2370,7 +2576,7 @@ mod snapshot_header_tests {
     use super::*;
 
     #[test]
-    fn snapshot_header_preserves_full_abi_version() {
+    fn snapshot_header_preserves_full_format_version() {
         for version in [1, 255, 256, 257, 0x0102_0304, u32::MAX] {
             let header = snapshot_header(version);
             assert_eq!(&header[..4], b"RPRS");
@@ -2392,21 +2598,157 @@ mod snapshot_header_tests {
     }
 
     #[test]
+    fn deltas_and_ticks_have_their_own_versioned_headers() {
+        let snapshot = snapshot_header(SNAPSHOT_FORMAT_VERSION);
+        let delta = wire_header(DELTA_MAGIC, SNAPSHOT_FORMAT_VERSION);
+        let tick = wire_header(TICK_MAGIC, SNAPSHOT_FORMAT_VERSION);
+        assert_eq!((&delta[..4], &tick[..4]), (&b"RPRD"[..], &b"RPRT"[..]));
+        assert_eq!(delta[4..], snapshot[4..]);
+        assert_eq!(tick[4..], snapshot[4..]);
+        assert_ne!(
+            delta,
+            wire_header(DELTA_MAGIC, SNAPSHOT_FORMAT_VERSION + 256)
+        );
+        unsafe {
+            let world = rpr_new_world();
+            assert_eq!(rpr_enable_change_tracking(world), RPR_OK);
+            let result = rpr_serialize_world_delta(world, std::ptr::null(), 0);
+            assert_eq!(rpr_last_status(), RPR_OK);
+            assert!((*result.delta).0.starts_with(&delta));
+            assert!((*result.tick).0.starts_with(&tick));
+            let change_tick = rpr_change_tick(world);
+            assert!((*change_tick).0.starts_with(&tick));
+            assert_eq!(rpr_free_bytes(change_tick), RPR_OK);
+            assert_eq!(rpr_free_bytes(result.delta), RPR_OK);
+            assert_eq!(rpr_free_bytes(result.tick), RPR_OK);
+            assert_eq!(rpr_free_world(world), RPR_OK);
+        }
+    }
+
+    #[test]
+    fn delta_errors_tell_untouched_worlds_from_partial_patches() {
+        use rapier::data::DeltaError as E;
+        for (error, status) in [
+            (E::TrackingDisabled, RPR_UNSUPPORTED),
+            (E::UnknownBaseline, RPR_BASELINE_MISMATCH),
+            (E::BaselineMismatch, RPR_BASELINE_MISMATCH),
+            (E::MissingShape, RPR_BASELINE_MISMATCH),
+            (E::Malformed, RPR_DELTA_INCONSISTENT),
+        ] {
+            assert_eq!(delta_error(error).0, status);
+        }
+    }
+
+    /// Bytes serialized as one length-prefixed run, so the 256 MiB probes stay fast.
+    struct Blob(Vec<u8>);
+
+    impl serde::Serialize for Blob {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+            s.serialize_bytes(&self.0)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Blob {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct Visitor;
+            impl serde::de::Visitor<'_> for Visitor {
+                type Value = Blob;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("bytes")
+                }
+                fn visit_byte_buf<E>(self, v: Vec<u8>) -> std::result::Result<Blob, E> {
+                    Ok(Blob(v))
+                }
+                fn visit_bytes<E>(self, v: &[u8]) -> std::result::Result<Blob, E> {
+                    Ok(Blob(v.to_vec()))
+                }
+            }
+            d.deserialize_byte_buf(Visitor)
+        }
+    }
+
+    #[test]
+    fn largest_encodable_blob_decodes() {
+        // The 256 MiB limit covers the header; a blob payload adds an 8-byte length prefix.
+        let largest = MAX_SNAPSHOT_BYTES - SNAPSHOT_HEADER_LEN - 8;
+        let bytes = encode_wire(DELTA_MAGIC, &Blob(vec![1; largest])).unwrap();
+        assert_eq!(bytes.len(), MAX_SNAPSHOT_BYTES);
+        let decoded: Blob =
+            unsafe { decode_wire(DELTA_MAGIC, "delta", bytes.as_ptr(), bytes.len()) }.unwrap();
+        assert_eq!(decoded.0.len(), largest);
+        drop(decoded);
+
+        // The size is checked before the bytes are read.
+        let (status, message) =
+            unsafe { decode_wire::<Blob>(DELTA_MAGIC, "delta", bytes.as_ptr(), bytes.len() + 1) }
+                .err()
+                .unwrap();
+        assert_eq!(
+            (status, message.as_str()),
+            (RPR_INVALID_ARGUMENT, "delta exceeds 256 MiB")
+        );
+        drop(bytes);
+
+        let (status, _) = encode_wire(DELTA_MAGIC, &Blob(vec![1; largest + 1]))
+            .err()
+            .unwrap();
+        assert_eq!(status, RPR_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn v0_36_wire_headers_are_rejected() {
+        // v0.36 wrote the ABI version, 1, where the format version now is.
+        assert_ne!(SNAPSHOT_FORMAT_VERSION, 1);
+        let downgrade = |bytes: &[u8], magic| {
+            let mut old = wire_header(magic, 1).to_vec();
+            old.extend_from_slice(&bytes[SNAPSHOT_HEADER_LEN..]);
+            old
+        };
+        unsafe {
+            let world = rpr_new_world();
+            assert_eq!(rpr_enable_change_tracking(world), RPR_OK);
+            let snapshot = rpr_serialize_world(world);
+            let old = downgrade(&(*snapshot).0, SNAPSHOT_MAGIC);
+            assert!(rpr_deserialize_world(old.as_ptr(), old.len()).is_null());
+            assert_eq!(rpr_last_status(), RPR_INVALID_ARGUMENT);
+
+            let result = rpr_serialize_world_delta(world, std::ptr::null(), 0);
+            assert_eq!(rpr_last_status(), RPR_OK);
+            let old_delta = downgrade(&(*result.delta).0, DELTA_MAGIC);
+            assert!(rpr_apply_world_delta(world, old_delta.as_ptr(), old_delta.len()).is_null());
+            assert_eq!(rpr_last_status(), RPR_INVALID_ARGUMENT);
+            let old_tick = downgrade(&(*result.tick).0, TICK_MAGIC);
+            let since = rpr_serialize_world_delta(world, old_tick.as_ptr(), old_tick.len());
+            assert!(since.delta.is_null() && since.tick.is_null());
+            assert_eq!(rpr_last_status(), RPR_INVALID_ARGUMENT);
+            assert_eq!(
+                rpr_set_delta_baseline(world, old_tick.as_ptr(), old_tick.len()),
+                RPR_INVALID_ARGUMENT
+            );
+
+            for bytes in [snapshot, result.delta, result.tick] {
+                assert_eq!(rpr_free_bytes(bytes), RPR_OK);
+            }
+            assert_eq!(rpr_free_world(world), RPR_OK);
+        }
+    }
+
+    #[test]
     fn snapshots_reject_incompatible_and_truncated_headers() {
         unsafe {
             let world = rpr_new_world();
             let snapshot = rpr_serialize_world(world);
             assert_eq!(rpr_last_status(), RPR_OK);
             let data = &(*snapshot).0;
-            let header = snapshot_header(RPR_ABI_VERSION);
+            let header = snapshot_header(SNAPSHOT_FORMAT_VERSION);
             assert!(data.starts_with(&header));
 
             let restored = rpr_deserialize_world(data.as_ptr(), data.len());
             assert_eq!(rpr_last_status(), RPR_OK);
             assert_eq!(rpr_free_world(restored), RPR_OK);
 
-            // Every header byte is checked, including the high ABI bytes that
-            // previously disappeared in the u8 cast (e.g. ABI 1 versus 257).
+            // Every header byte is checked, including the high version bytes that
+            // previously disappeared in the u8 cast (e.g. version 1 versus 257).
             for index in 0..SNAPSHOT_HEADER_LEN {
                 let mut invalid = data.clone();
                 invalid[index] ^= 1;

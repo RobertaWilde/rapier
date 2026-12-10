@@ -3731,6 +3731,21 @@ typedef struct R2ByteView {
 } R2ByteView;
 
 /**
+ * Owned delta and tick bytes produced by SerializeWorldDelta. Release each with FreeBytes.
+ * @ingroup worlds
+ */
+typedef struct R2WorldDelta {
+  /**
+   * Owned delta bytes for ApplyWorldDelta on a receiver; NULL on failure.
+   */
+  struct R2Bytes *delta;
+  /**
+   * Owned bytes of the tick a receiver reaches once it applied the delta; NULL on failure.
+   */
+  struct R2Bytes *tick;
+} R2WorldDelta;
+
+/**
  * World-space line segment produced by physics debug rendering.
  * @ingroup events
  */
@@ -4658,6 +4673,20 @@ typedef struct R2DebugRenderStyle {
  * Conflicting or reentrant access to simulation state. No mutation was performed.
  */
 #define R2_WORLD_BUSY 8
+
+/**
+ * @ingroup errors
+ * A snapshot delta or tick names a baseline the world did not issue or does not hold.
+ * Resynchronize with a full delta, or a snapshot and SetDeltaBaseline.
+ */
+#define R2_BASELINE_MISMATCH 9
+
+/**
+ * @ingroup errors
+ * A well-formed snapshot delta was found inconsistent with the world while patching it, which
+ * may be partially patched. Resynchronize with a full delta, or a snapshot and SetDeltaBaseline.
+ */
+#define R2_DELTA_INCONSISTENT 10
 
 #ifdef __cplusplus
 extern "C" {
@@ -6019,15 +6048,15 @@ R2Status RAPIER_CALL r2DetectCollisions(struct R2World *world,
                                 const struct R2EventCollector *events);
 
 /**
- * Borrow snapshot bytes without copying; valid until r2FreeBytes. Never free the returned data
- * pointer.
+ * Borrow snapshot, delta or tick bytes without copying; valid until r2FreeBytes. Never free
+ * the returned data pointer.
  * @ingroup worlds
  */
 RAPIER_API struct R2ByteView RAPIER_CALL r2Bytes_Data(const struct R2Bytes *bytes);
 
 /**
- * Release an owned snapshot byte buffer. NULL is allowed. Do not pass borrowed pointers or free
- * the object twice.
+ * Release an owned snapshot, delta or tick byte buffer. NULL is allowed. Do not pass borrowed
+ * pointers or free the object twice.
  * @ingroup worlds
  */
 RAPIER_API R2Status RAPIER_CALL r2FreeBytes(struct R2Bytes *bytes);
@@ -6045,6 +6074,61 @@ RAPIER_API struct R2Bytes *RAPIER_CALL r2SerializeWorld(const struct R2World *wo
  * @ingroup worlds
  */
 RAPIER_API struct R2World *RAPIER_CALL r2DeserializeWorld(const uint8_t *data, size_t count);
+
+/**
+ * Start recording which parts of the world change, for r2SerializeWorldDelta. Restarting
+ * it invalidates every tick issued before; see @ref snapshot_deltas.
+ * @ingroup worlds
+ */
+RAPIER_API R2Status RAPIER_CALL r2EnableChangeTracking(struct R2World *world);
+
+/**
+ * Stop recording changes and drop the recorded state, invalidating every issued tick; see
+ * @ref snapshot_deltas.
+ * @ingroup worlds
+ */
+RAPIER_API R2Status RAPIER_CALL r2DisableChangeTracking(struct R2World *world);
+
+/**
+ * Return owned bytes of a tick naming the world's current state, without building a delta
+ * (release with r2FreeBytes; NULL on failure). Call it right before r2SerializeWorld to
+ * bootstrap a receiver from that snapshot; see @ref snapshot_deltas.
+ * @ingroup worlds
+ */
+RAPIER_API struct R2Bytes *RAPIER_CALL r2ChangeTick(struct R2World *world);
+
+/**
+ * Declare that this world holds the sender's state at the `tick` bytes (from
+ * r2ChangeTick), so incremental deltas from that tick can be applied to it. See
+ * @ref snapshot_deltas.
+ * @ingroup worlds
+ */
+RAPIER_API
+R2Status RAPIER_CALL r2SetDeltaBaseline(struct R2World *world,
+                                 const uint8_t *tick,
+                                 size_t tick_count);
+
+/**
+ * Return owned bytes of the changes since the `since` tick bytes (since_count 0, with any pointer:
+ * the full state), and of the tick a receiver reaches once it applied them. Release both with
+ * r2FreeBytes; both are NULL on failure. See @ref snapshot_deltas for the error codes.
+ * @ingroup worlds
+ */
+RAPIER_API
+struct R2WorldDelta RAPIER_CALL r2SerializeWorldDelta(struct R2World *world,
+                                               const uint8_t *since,
+                                               size_t since_count);
+
+/**
+ * Apply only trusted delta bytes from the identical Rapier build, and return owned bytes of the
+ * tick to acknowledge to the sender (release with r2FreeBytes; NULL on failure). See
+ * @ref snapshot_deltas for the baseline this world must hold and for recovery after a failure.
+ * @ingroup worlds
+ */
+RAPIER_API
+struct R2Bytes *RAPIER_CALL r2ApplyWorldDelta(struct R2World *world,
+                                       const uint8_t *data,
+                                       size_t count);
 
 /**
  * Copy the debug-render lines of the world with the default style. mode combines R2_DEBUG_* bits;
@@ -14633,6 +14717,21 @@ typedef struct R3ByteView {
 } R3ByteView;
 
 /**
+ * Owned delta and tick bytes produced by SerializeWorldDelta. Release each with FreeBytes.
+ * @ingroup worlds
+ */
+typedef struct R3WorldDelta {
+  /**
+   * Owned delta bytes for ApplyWorldDelta on a receiver; NULL on failure.
+   */
+  struct R3Bytes *delta;
+  /**
+   * Owned bytes of the tick a receiver reaches once it applied the delta; NULL on failure.
+   */
+  struct R3Bytes *tick;
+} R3WorldDelta;
+
+/**
  * World-space line segment produced by physics debug rendering.
  * @ingroup events
  */
@@ -15560,6 +15659,20 @@ typedef struct R3DebugRenderStyle {
  * Conflicting or reentrant access to simulation state. No mutation was performed.
  */
 #define R3_WORLD_BUSY 8
+
+/**
+ * @ingroup errors
+ * A snapshot delta or tick names a baseline the world did not issue or does not hold.
+ * Resynchronize with a full delta, or a snapshot and SetDeltaBaseline.
+ */
+#define R3_BASELINE_MISMATCH 9
+
+/**
+ * @ingroup errors
+ * A well-formed snapshot delta was found inconsistent with the world while patching it, which
+ * may be partially patched. Resynchronize with a full delta, or a snapshot and SetDeltaBaseline.
+ */
+#define R3_DELTA_INCONSISTENT 10
 
 #ifdef __cplusplus
 extern "C" {
@@ -16921,15 +17034,15 @@ R3Status RAPIER_CALL r3DetectCollisions(struct R3World *world,
                                 const struct R3EventCollector *events);
 
 /**
- * Borrow snapshot bytes without copying; valid until r3FreeBytes. Never free the returned data
- * pointer.
+ * Borrow snapshot, delta or tick bytes without copying; valid until r3FreeBytes. Never free
+ * the returned data pointer.
  * @ingroup worlds
  */
 RAPIER_API struct R3ByteView RAPIER_CALL r3Bytes_Data(const struct R3Bytes *bytes);
 
 /**
- * Release an owned snapshot byte buffer. NULL is allowed. Do not pass borrowed pointers or free
- * the object twice.
+ * Release an owned snapshot, delta or tick byte buffer. NULL is allowed. Do not pass borrowed
+ * pointers or free the object twice.
  * @ingroup worlds
  */
 RAPIER_API R3Status RAPIER_CALL r3FreeBytes(struct R3Bytes *bytes);
@@ -16947,6 +17060,61 @@ RAPIER_API struct R3Bytes *RAPIER_CALL r3SerializeWorld(const struct R3World *wo
  * @ingroup worlds
  */
 RAPIER_API struct R3World *RAPIER_CALL r3DeserializeWorld(const uint8_t *data, size_t count);
+
+/**
+ * Start recording which parts of the world change, for r3SerializeWorldDelta. Restarting
+ * it invalidates every tick issued before; see @ref snapshot_deltas.
+ * @ingroup worlds
+ */
+RAPIER_API R3Status RAPIER_CALL r3EnableChangeTracking(struct R3World *world);
+
+/**
+ * Stop recording changes and drop the recorded state, invalidating every issued tick; see
+ * @ref snapshot_deltas.
+ * @ingroup worlds
+ */
+RAPIER_API R3Status RAPIER_CALL r3DisableChangeTracking(struct R3World *world);
+
+/**
+ * Return owned bytes of a tick naming the world's current state, without building a delta
+ * (release with r3FreeBytes; NULL on failure). Call it right before r3SerializeWorld to
+ * bootstrap a receiver from that snapshot; see @ref snapshot_deltas.
+ * @ingroup worlds
+ */
+RAPIER_API struct R3Bytes *RAPIER_CALL r3ChangeTick(struct R3World *world);
+
+/**
+ * Declare that this world holds the sender's state at the `tick` bytes (from
+ * r3ChangeTick), so incremental deltas from that tick can be applied to it. See
+ * @ref snapshot_deltas.
+ * @ingroup worlds
+ */
+RAPIER_API
+R3Status RAPIER_CALL r3SetDeltaBaseline(struct R3World *world,
+                                 const uint8_t *tick,
+                                 size_t tick_count);
+
+/**
+ * Return owned bytes of the changes since the `since` tick bytes (since_count 0, with any pointer:
+ * the full state), and of the tick a receiver reaches once it applied them. Release both with
+ * r3FreeBytes; both are NULL on failure. See @ref snapshot_deltas for the error codes.
+ * @ingroup worlds
+ */
+RAPIER_API
+struct R3WorldDelta RAPIER_CALL r3SerializeWorldDelta(struct R3World *world,
+                                               const uint8_t *since,
+                                               size_t since_count);
+
+/**
+ * Apply only trusted delta bytes from the identical Rapier build, and return owned bytes of the
+ * tick to acknowledge to the sender (release with r3FreeBytes; NULL on failure). See
+ * @ref snapshot_deltas for the baseline this world must hold and for recovery after a failure.
+ * @ingroup worlds
+ */
+RAPIER_API
+struct R3Bytes *RAPIER_CALL r3ApplyWorldDelta(struct R3World *world,
+                                       const uint8_t *data,
+                                       size_t count);
 
 /**
  * Copy the debug-render lines of the world with the default style. mode combines R3_DEBUG_* bits;

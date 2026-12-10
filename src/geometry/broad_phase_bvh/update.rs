@@ -54,6 +54,7 @@ impl BroadPhaseBvh {
         // `modified_colliders` shares the same index.
         for handle in removed_colliders {
             self.tree.remove(handle.into_raw_parts().0);
+            self.leaf_stamps.mark(handle.into_raw_parts().0 as usize);
         }
 
         let first_pass = self.tree.is_empty();
@@ -299,6 +300,17 @@ impl BroadPhaseBvh {
                 .refit_partial(&self.prev_updated_leaves, &self.curr_updated_leaves);
         }
         core::mem::swap(&mut self.prev_updated_leaves, &mut self.curr_updated_leaves);
+        // The refit resolved the flags of both frames' updated leaves (and moved the
+        // current ones): their serialized state changed.
+        if self.leaf_stamps.is_enabled() {
+            for leaf in self
+                .prev_updated_leaves
+                .iter()
+                .chain(&self.curr_updated_leaves)
+            {
+                self.leaf_stamps.mark(*leaf as usize);
+            }
+        }
 
         self.deferred_optimize_pending |= defer_optimize;
 
@@ -398,9 +410,7 @@ impl BroadPhaseBvh {
                     Some((handle1, handle2))
                 };
 
-            // rayon's ordered collect keeps the new pairs in traversal order, so the pair
-            // set, adjacency lists and emitted events stay deterministic — and identical to
-            // the sequential filter below.
+            // The new pairs are sorted right after, so the collection order does not matter.
             // TODO(perf): avoid systematic `Vec` allocation.
             #[cfg(feature = "parallel")]
             let new_pairs: Vec<(ColliderHandle, ColliderHandle)> = {
@@ -414,9 +424,18 @@ impl BroadPhaseBvh {
             let new_pairs: Vec<(ColliderHandle, ColliderHandle)> =
                 candidates.iter().filter_map(filter_new).collect();
 
+            // Canonical order: the traversal order reflects the tree's internal
+            // topology, which is a rebuildable cache (snapshots store only the leaves);
+            // it must not leak into the `AddPair` sequence, which decides
+            // contact-graph edge-id assignment.
+            let mut new_pairs = new_pairs;
+            new_pairs.sort_unstable_by_key(|(h1, h2)| (h1.into_raw_parts(), h2.into_raw_parts()));
+
             for (handle1, handle2) in new_pairs {
                 let prev = self.pairs.insert((handle1, handle2), self.frame_index);
                 debug_assert!(prev.is_none());
+                self.pair_stamps.mark(handle1.into_raw_parts().0 as usize);
+                self.pair_stamps.mark(handle2.into_raw_parts().0 as usize);
                 self.pair_adjacency
                     .ensure_element_exist(handle1.0, Vec::new())
                     .push(handle2);
@@ -455,7 +474,9 @@ impl BroadPhaseBvh {
         // colliders on its own).
         for handle in removed_colliders {
             if let Some(mut others) = self.pair_adjacency.remove(handle.0, Vec::new()) {
+                self.pair_stamps.mark(handle.into_raw_parts().0 as usize);
                 for other in others.drain(..) {
+                    self.pair_stamps.mark(other.into_raw_parts().0 as usize);
                     self.stale_pairs.push((*handle, other, false));
                 }
             }
@@ -589,6 +610,8 @@ impl BroadPhaseBvh {
             // The `remove` check also deduplicates: the same pair can be pushed twice
             // if both its colliders changed this frame.
             if crate::utils::hashmap_remove(&mut self.pairs, &(h0, h1)).is_some() {
+                self.pair_stamps.mark(h0.into_raw_parts().0 as usize);
+                self.pair_stamps.mark(h1.into_raw_parts().0 as usize);
                 for (ha, hb) in [(h0, h1), (h1, h0)] {
                     if let Some(others) = self.pair_adjacency.get_mut(ha.0) {
                         if let Some(pos) = others.iter().position(|h| *h == hb) {

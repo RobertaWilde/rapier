@@ -43,6 +43,13 @@ impl NarrowPhase {
         // meshes (`None`: no soft contact detection, as in the collision pipeline).
         soft_bodies: Option<(&SoftBodySet, &IntegrationParameters)>,
     ) {
+        // A freshly deserialized narrow phase holds compact solver-contact stubs;
+        // replay them before anything reads solver contacts.
+        #[cfg(feature = "serde-serialize")]
+        if !self.pending_solver_replay.is_none() {
+            self.rebuild_solver_contacts(bodies, colliders);
+        }
+
         self.update_awake_body_mask(islands);
         let awake_body_mask = core::mem::take(&mut self.awake_body_mask);
         let soft_ctx = soft_bodies.map(|(soft_bodies, params)| SoftDetectionCtx {
@@ -309,6 +316,8 @@ impl NarrowPhase {
             self.update_soft_self_contacts(&ctx, bodies);
         }
 
+        // Every candidate pair may have been written (updated, transitioned, colored).
+        self.contact_graph.graph.mark_edges(&update_candidates);
         self.update_candidates = update_candidates;
         self.awake_body_mask = awake_body_mask;
         #[cfg(not(feature = "parallel"))]

@@ -187,7 +187,9 @@ impl PhysicsPipeline {
                     let mut quarantined_colliders = Vec::new();
 
                     for handle in chunk {
-                        let rb = bodies.index_mut_internal(*handle);
+                        // Unstamped: stamping may grow shared storage, and the active-set
+                        // stamping covers these writes.
+                        let rb = bodies.index_mut_unstamped(*handle);
                         // Non-finite pose containment; see the serial branch.
                         if !rb.pos.next_position.is_finite() {
                             quarantined_bodies.push((*handle, rb.pos.position));
@@ -198,7 +200,7 @@ impl PhysicsPipeline {
                         // Cluster proxies' colliders: see the serial branch.
                         if !rb.is_soft_frame() {
                             for co_handle in rb.colliders.0.iter() {
-                                let co = colliders.index_mut_internal(*co_handle);
+                                let co = colliders.index_mut_unstamped(*co_handle);
                                 let new_pos =
                                     rb.pos.position * co.parent.as_ref().unwrap().pos_wrt_parent;
                                 co.pos = crate::geometry::ColliderPosition(new_pos);
@@ -325,20 +327,26 @@ impl PhysicsPipeline {
         self.counters.reset();
         self.counters.step_started();
         self.quarantine.clear();
+        self.begin_change_tracking(
+            islands,
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            impulse_joints,
+            multibody_joints,
+            soft_bodies,
+            ccd_solver,
+        );
 
         // Apply some of delayed wake-ups.
         self.counters.stages.user_changes.start();
-        #[cfg(feature = "enhanced-determinism")]
-        let to_wake_up_iterator = impulse_joints
-            .to_wake_up
-            .drain(..)
-            .chain(multibody_joints.to_wake_up.drain(..));
-        #[cfg(not(feature = "enhanced-determinism"))]
-        let to_wake_up_iterator = impulse_joints
-            .to_wake_up
-            .drain()
-            .chain(multibody_joints.to_wake_up.drain());
-        for handle in to_wake_up_iterator {
+        // In handle order, as snapshots store them: the wake order shapes the active set.
+        let to_wake_up = crate::dynamics::sorted_wake_ups(&impulse_joints.to_wake_up);
+        let mb_to_wake_up = crate::dynamics::sorted_wake_ups(&multibody_joints.to_wake_up);
+        impulse_joints.to_wake_up.clear();
+        multibody_joints.to_wake_up.clear();
+        for handle in to_wake_up.into_iter().chain(mb_to_wake_up) {
             islands.wake_up(bodies, handle, true);
         }
 
@@ -397,17 +405,12 @@ impl PhysicsPipeline {
         }
 
         // Join islands based on new joints.
-        #[cfg(feature = "enhanced-determinism")]
-        let to_join_iterator = impulse_joints
-            .to_join
-            .drain(..)
-            .chain(multibody_joints.to_join.drain(..));
-        #[cfg(not(feature = "enhanced-determinism"))]
-        let to_join_iterator = impulse_joints
-            .to_join
-            .drain()
-            .chain(multibody_joints.to_join.drain());
-        for (handle1, handle2) in to_join_iterator {
+        // In handle order, as snapshots store them.
+        let to_join = crate::dynamics::sorted_joins(&impulse_joints.to_join);
+        let mb_to_join = crate::dynamics::sorted_joins(&multibody_joints.to_join);
+        impulse_joints.to_join.clear();
+        multibody_joints.to_join.clear();
+        for (handle1, handle2) in to_join.into_iter().chain(mb_to_join) {
             islands.interaction_changed(bodies, Some(handle1), Some(handle2), false);
         }
 
@@ -435,11 +438,26 @@ impl PhysicsPipeline {
 
         // TODO: do this only on user-change.
         // TODO: do we want some kind of automatic inverse kinematics?
-        for multibody in &mut multibody_joints.multibodies {
-            multibody.1.forward_kinematics(bodies, true);
-            multibody
-                .1
-                .update_rigid_bodies_internal(bodies, true, false, false);
+        #[cfg(feature = "serde-serialize")]
+        let tracked =
+            bodies.bodies.stamps.is_enabled() || multibody_joints.multibodies.stamps.is_enabled();
+        #[cfg(not(feature = "serde-serialize"))]
+        let tracked = false;
+        if tracked {
+            #[cfg(feature = "serde-serialize")]
+            Self::forward_kinematics_tracking_changes(bodies, multibody_joints);
+        } else {
+            for multibody in &mut multibody_joints.multibodies {
+                multibody.1.forward_kinematics(bodies, true);
+                multibody
+                    .1
+                    .update_rigid_bodies_internal(bodies, true, false, false);
+            }
+            // Untracked: the pass applied the edits, nothing is left to stamp.
+            #[cfg(feature = "serde-serialize")]
+            multibody_joints
+                .fk_touched
+                .end(multibody_joints.topology_epoch);
         }
 
         // The soft meshes' vertex caches, read by the soft contact passes.
@@ -478,6 +496,7 @@ impl PhysicsPipeline {
                 multibody_joints,
             );
             colliders.set_modified(modified_colliders);
+            Self::end_change_tracking(islands, bodies, colliders);
             self.counters.step_completed();
             return;
         }
@@ -710,6 +729,7 @@ impl PhysicsPipeline {
         self.counters.cd.final_broad_phase_time.pause();
         self.counters.stages.collision_detection_time.pause();
 
+        Self::end_change_tracking(islands, bodies, colliders);
         self.counters.step_completed();
     }
 }

@@ -7,6 +7,10 @@ mod intersections;
 mod pair_management;
 mod pair_update;
 mod queries;
+#[cfg(feature = "serde-serialize")]
+mod restore;
+#[cfg(feature = "serde-serialize")]
+mod snapshot_delta;
 pub(crate) mod soft_contacts;
 mod solver_graph;
 #[cfg(test)]
@@ -389,6 +393,9 @@ pub struct NarrowPhase {
     /// Workspace: edges flagged for force-event membership reconciliation because a collider
     /// was user-modified this step (an `ActiveEvents`/threshold flip has no change flag
     /// and need not trigger a contact update, so it would otherwise go unnoticed mid-epoch).
+    /// Cleared before every user-change pass reads it, so snapshots skip it (a collision-only
+    /// step leaves it filled).
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
     force_event_flagged: Vec<u32>,
     /// Whether the force-event pair list is intact. It is maintained incrementally
     /// through every transition, so it does NOT need epoch full rebuilds; `false`
@@ -408,6 +415,19 @@ pub struct NarrowPhase {
     /// step) skip the buffer reallocation of freshly constructed pairs.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     retired_pairs: Vec<ContactPair>,
+    /// The contact pairs whose replayable solver contacts may still hold deserialized stubs
+    /// (see `restore`): every pair after a deserialization, the patched ones after deltas.
+    #[cfg(feature = "serde-serialize")]
+    #[serde(skip, default = "all_stale")]
+    pending_solver_replay: crate::data::delta::StaleSlots,
+    #[cfg(feature = "serde-serialize")]
+    #[serde(skip)]
+    delta_state: snapshot_delta::NarrowPhaseDeltaState,
+}
+
+#[cfg(feature = "serde-serialize")]
+fn all_stale() -> crate::data::delta::StaleSlots {
+    crate::data::delta::StaleSlots::All
 }
 
 pub(crate) type ContactManifoldIndex = usize;
@@ -451,6 +471,10 @@ impl NarrowPhase {
             force_list_valid: false,
             solver_color_todo: Vec::new(),
             soft_self: Default::default(),
+            #[cfg(feature = "serde-serialize")]
+            pending_solver_replay: crate::data::delta::StaleSlots::None,
+            #[cfg(feature = "serde-serialize")]
+            delta_state: Default::default(),
         }
     }
 

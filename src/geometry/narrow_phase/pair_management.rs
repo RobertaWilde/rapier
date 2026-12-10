@@ -30,6 +30,10 @@ impl NarrowPhase {
         bodies: &mut RigidBodySet,
         events: &dyn EventHandler,
     ) {
+        // The physics pipeline drains these flags every step; the collision pipeline never
+        // reconciles force events, so drop stale ones instead of letting them pile up.
+        self.force_event_flagged.clear();
+
         // TODO: avoid these hash-maps.
         // They are necessary to handle the swap-remove done internally
         // by the contact/intersection graphs when a node is removed.
@@ -159,11 +163,19 @@ impl NarrowPhase {
             }
         }
 
+        // The removed pairs must give their solver colours back to the surviving bodies.
+        let masks = &mut self.body_solver_color_masks;
+        for (_, _, _, pair) in self.contact_graph.interactions_with_mut(contact_graph_id) {
+            super::clear_pair_solver_color(masks, pair);
+        }
+
         // Node removal swap-removes contact-graph edges, shifting the edge indices the
         // solver graph's `ContactRef`s and the force-event list are keyed by (neither is
         // mirrored through node removal), so both must be rebuilt from scratch next step.
         self.solver_graph_valid = false;
         self.force_list_valid = false;
+        #[cfg(feature = "serde-serialize")]
+        self.pending_solver_replay.slots_moved();
         let pair_solver_hints = &mut self.pair_solver_hints;
         // Persistent islands can't be rebuilt lazily like the tables above:
         // unlink each removed edge and mirror each swap-remove exactly.
@@ -237,12 +249,14 @@ impl NarrowPhase {
                     // so that the narrow-phase properly takes into account the change in, e.g.,
                     // collision groups. Waking up the modified collider's parent isn't enough because
                     // it could be a fixed or kinematic body which don't propagate the wake-up state.
-                    // A pure in-place deformation (soft-body surface) is simulation-driven, not a
-                    // user change: it must not keep its island awake.
-                    let deformed_only = (co.changes
-                        & !(ColliderChanges::IN_MODIFIED_SET | ColliderChanges::DEFORMED))
+                    // An in-place deformation (soft-body surface) or a parent's center-of-mass move
+                    // wakes nothing: the first is simulation-driven, the user wakes the second.
+                    let wakes = !(co.changes
+                        & !(ColliderChanges::IN_MODIFIED_SET
+                            | ColliderChanges::DEFORMED
+                            | ColliderChanges::PARENT_CENTER_OF_MASS))
                         .is_empty();
-                    if let Some(islands) = islands.as_deref_mut().filter(|_| !deformed_only) {
+                    if let Some(islands) = islands.as_deref_mut().filter(|_| wakes) {
                         if let Some(co_parent) = &co.parent {
                             islands.wake_up(bodies, co_parent.handle, true);
                         }
@@ -274,6 +288,7 @@ impl NarrowPhase {
                         }
 
                         for edge_id in edges_to_recolor {
+                            self.contact_graph.graph.mark_edge(edge_id);
                             let pair = &mut self.contact_graph.graph.edges[edge_id].weight;
                             clear_pair_solver_color(&mut self.body_solver_color_masks, pair);
 
@@ -437,6 +452,10 @@ impl NarrowPhase {
                     let edges_ptr = self.contact_graph.graph.edges.as_mut_ptr();
                     let mut removed_index = usize::MAX;
                     let mut consistent = true;
+                    #[cfg(feature = "serde-serialize")]
+                    self.pending_solver_replay.slots_moved();
+                    // Pairs whose bucket position the removal rewrote (pre-removal indices).
+                    let mut fixed_up = Vec::new();
                     let contact_pair = self.contact_graph.remove_edge_with(
                         gid1.contact_graph_index,
                         gid2.contact_graph_index,
@@ -471,7 +490,9 @@ impl NarrowPhase {
                                             &mut (*sm_ptr.add(ordinal)).data;
                                         let pos = (*mdata).graph_pos;
                                         if pos.is_some() {
-                                            Self::remove_and_fixup(graph, edges_ptr, pos);
+                                            fixed_up.extend(Self::remove_and_fixup(
+                                                graph, edges_ptr, pos,
+                                            ));
                                             (*mdata).graph_pos = GraphPos::NONE;
                                         }
                                     }
@@ -498,6 +519,14 @@ impl NarrowPhase {
                             }
                         },
                     );
+
+                    // The last edge took the removed slot (stamped by the graph); others kept theirs.
+                    let num_left = self.contact_graph.graph.edges.len() as u32;
+                    for edge in fixed_up {
+                        if edge < num_left {
+                            self.contact_graph.graph.mark_edge(edge as usize);
+                        }
+                    }
 
                     if !consistent {
                         // Deserialized/degenerate bookkeeping: rebuild from scratch.

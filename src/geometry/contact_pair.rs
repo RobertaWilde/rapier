@@ -177,7 +177,6 @@ fn default_solver_color_bodies() -> [u32; 2] {
     [u32::MAX; 2]
 }
 
-#[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
 #[derive(Clone)]
 /// All contact information between two colliding colliders.
 ///
@@ -207,6 +206,10 @@ fn default_solver_color_bodies() -> [u32; 2] {
 ///     println!("Contact normal: {:?}", manifold.data.normal);
 /// }
 /// ```
+///
+/// Its serde form stores replayable solver contacts compactly: a pair deserialized on its own
+/// has zero manifold normals and solver contacts until a `NarrowPhase` holding it replays them
+/// ([`NarrowPhase::rebuild_solver_contacts`](crate::geometry::NarrowPhase::rebuild_solver_contacts)).
 pub struct ContactPair {
     /// The first collider involved in the contact pair.
     pub collider1: ColliderHandle,
@@ -243,6 +246,9 @@ pub enum PairContacts {
 }
 
 /// The contact manifolds of a [`ContactPair`], with the solver's bookkeeping about them.
+///
+/// Serialized on its own, it is stored verbatim; within a [`ContactPair`], replayable solver
+/// contacts are stored compactly.
 #[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
 #[derive(Clone)]
 pub struct RigidPairContacts {
@@ -291,6 +297,20 @@ pub struct RigidPairContacts {
     /// for every other pair.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     pub(crate) soft: Option<Box<SoftRigidContacts>>,
+    /// Set by deserialization when this pair used the compact encoding, telling the
+    /// post-restore pass to replay its solver data (verbatim pairs are never replayed).
+    #[cfg(feature = "serde-serialize")]
+    #[serde(skip)]
+    pub(crate) pending_replay: Option<Box<PendingReplay>>,
+}
+
+/// The replay a compact-encoded pair still awaits after a deserialization.
+#[cfg(feature = "serde-serialize")]
+#[derive(Clone, Debug)]
+pub(crate) struct PendingReplay {
+    /// Per manifold (plain manifolds then clusters), the points whose
+    /// `warmstart_tangent_world` must be recomputed; the others were stored verbatim.
+    pub(crate) recompute_tangent: Vec<Vec<u32>>,
 }
 
 impl RigidPairContacts {
@@ -304,6 +324,8 @@ impl RigidPairContacts {
             workspace: None,
             recycle_state: None,
             soft: None,
+            #[cfg(feature = "serde-serialize")]
+            pending_replay: None,
         }
     }
 
@@ -334,6 +356,10 @@ impl RigidPairContacts {
         self.workspace = None;
         self.recycle_state = None;
         self.soft = None;
+        #[cfg(feature = "serde-serialize")]
+        {
+            self.pending_replay = None;
+        }
     }
 
     /// Is there any active contact among this side's solver manifolds?
@@ -346,8 +372,9 @@ impl RigidPairContacts {
 
 /// The relative configuration of a contact pair at its last full narrow-phase
 /// update, used by contact recycling to bound how much the pair moved since.
+///
+/// Serialized without `pos12`, which the replay state's collider poses give back bit for bit.
 #[derive(Copy, Clone, Debug)]
-#[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
 pub(crate) struct ContactRecycleState {
     /// Pose of the second collider relative to the first at the last full update.
     pub pos12: Pose,
@@ -364,6 +391,93 @@ pub(crate) struct ContactRecycleState {
     /// precomputed at the last full update (it depends on whether the pair had
     /// active contacts, which recycling doesn't change).
     pub max_drift: Real,
+    /// The state only the post-restore solver-contact replay reads.
+    #[cfg(feature = "serde-serialize")]
+    pub replay: ContactReplayState,
+}
+
+#[cfg(feature = "serde-serialize")]
+mod recycle_state_serde {
+    use super::{ContactRecycleState, ContactReplayState};
+    use crate::math::{Pose, Real, Rotation};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    struct Ser<'a> {
+        rot1: &'a Rotation,
+        rot2: &'a Rotation,
+        max_extent: Real,
+        max_drift: Real,
+        replay: &'a ContactReplayState,
+    }
+
+    #[derive(Deserialize)]
+    struct De {
+        rot1: Rotation,
+        rot2: Rotation,
+        max_extent: Real,
+        max_drift: Real,
+        replay: ContactReplayState,
+    }
+
+    impl Serialize for ContactRecycleState {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let ContactRecycleState {
+                // Recomputed on deserialization.
+                pos12: _,
+                rot1,
+                rot2,
+                max_extent,
+                max_drift,
+                replay,
+            } = self;
+            Ser {
+                rot1,
+                rot2,
+                max_extent: *max_extent,
+                max_drift: *max_drift,
+                replay,
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for ContactRecycleState {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let de = De::deserialize(deserializer)?;
+            // The same expression as the full update's `co1.pos.inv_mul(&co2.pos)`.
+            let pos1 = Pose::from_parts(de.replay.translation1, de.rot1);
+            let pos2 = Pose::from_parts(de.replay.translation2, de.rot2);
+            Ok(ContactRecycleState {
+                pos12: pos1.inv_mul(&pos2),
+                rot1: de.rot1,
+                rot2: de.rot2,
+                max_extent: de.max_extent,
+                max_drift: de.max_drift,
+                replay: de.replay,
+            })
+        }
+    }
+}
+
+/// The configuration of a pair's last full update that the post-restore solver-contact
+/// replay re-runs it at.
+#[cfg(feature = "serde-serialize")]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ContactReplayState {
+    /// World translation of the first collider at the last full update. With the recycle
+    /// state's rotations, it pins the exact world poses (deriving them through `pos12` rounds).
+    pub translation1: Vector,
+    /// World translation of the second collider at the last full update.
+    pub translation2: Vector,
+    /// The colliders' contact skins at the last full update (a skin change sets no
+    /// change flag, so the current values may differ while the pair recycles).
+    pub skin1: Real,
+    /// See [`Self::skin1`].
+    pub skin2: Real,
+    /// Whether that update's solver contacts can be replayed bit-exactly after a snapshot
+    /// restore: no `modify_solver_contacts` hook, and body poses derived from collider poses.
+    pub replayable: bool,
 }
 
 /// `cos Δθ` between two world rotations (in 3D, computed from the quaternion dot
@@ -1008,6 +1122,622 @@ impl ContactManifoldData {
     #[inline]
     pub fn num_active_contacts(&self) -> usize {
         self.solver_contacts.len()
+    }
+}
+
+/// The deterministic tangent basis the solver derives from a manifold normal (see
+/// `compute_tangent_contact_directions`), used to replay `warmstart_tangent_world`
+/// after a restore and to verify replayability at serialization.
+#[cfg(all(feature = "dim3", feature = "serde-serialize"))]
+pub(crate) fn replay_tangent_basis(normal: &Vector) -> (Vector, Vector) {
+    use crate::dynamics::solver::compute_tangent_contact_directions;
+    let [t1, t2] =
+        compute_tangent_contact_directions::<Real>(&-*normal, &Vector::ZERO, &Vector::ZERO);
+    (t1, t2)
+}
+
+/// Mirrors the solver writeback's `warmstart_tangent_world` expression exactly.
+#[cfg(all(feature = "dim3", feature = "serde-serialize"))]
+pub(crate) fn replay_tangent_world(t1: &Vector, t2: &Vector, data: &ContactData) -> Vector {
+    let imp = data.warmstart_tangent_impulse;
+    crate::utils::canonicalize_zero(*t1 * imp.x + *t2 * imp.y)
+}
+
+/// Custom serialization of [`ContactPair`]: each manifold's `normal` and `solver_contacts` shrink
+/// to one byte per solver contact when [`ContactReplayState::replayable`] says the restore can
+/// replay them from the recycle state's frozen poses (see `narrow_phase::restore`).
+#[cfg(feature = "serde-serialize")]
+mod pair_serde {
+    use super::*;
+    use crate::dynamics::solver::solver_contact_graph::GraphPos;
+    use crate::geometry::{Contact, ContactRecycleState};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[cfg(feature = "dim2")]
+    type PointVec = arrayvec::ArrayVec<Contact, 2>;
+    #[cfg(feature = "dim3")]
+    type PointVec = Vec<Contact>;
+
+    /// The is-new flag of a compact solver-contact id (bit 31 of the full id).
+    const ID_NEW_BIT: u8 = 1 << 7;
+
+    fn compact_id(id: ContactId) -> u8 {
+        (id & !NEW_CONTACT_BIT) as u8 | (((id & NEW_CONTACT_BIT) != 0) as u8) << 7
+    }
+
+    fn expand_id(id: u8) -> ContactId {
+        (id & !ID_NEW_BIT) as ContactId
+            | if id & ID_NEW_BIT != 0 {
+                NEW_CONTACT_BIT
+            } else {
+                0
+            }
+    }
+
+    /// The serialized subset of [`ContactData`]: the frozen lever arms are replayed by
+    /// the same pass as the solver contacts, and the world-space friction warm-start is
+    /// recomputed from `warmstart_tangent_impulse` and the manifold normal's tangent
+    /// basis (bit-verified at serialization, see `compact_point`).
+    #[derive(Serialize, Deserialize)]
+    struct CompactContactData {
+        impulse: Real,
+        tangent_impulse: TangentImpulse<Real>,
+        warmstart_impulse: Real,
+        warmstart_tangent_impulse: TangentImpulse<Real>,
+        #[cfg(feature = "dim3")]
+        warmstart_twist_impulse: Real,
+        /// `None` when the value equals the recomputation from the manifold normal's
+        /// tangent basis (the common case: every writeback since the point's last
+        /// normal change used exactly that basis); stored verbatim otherwise (e.g. a
+        /// never-solved point still holding its all-positive-zero default).
+        #[cfg(feature = "dim3")]
+        tangent_world: Option<Vector>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct CompactPoint {
+        local_p1: Vector,
+        local_p2: Vector,
+        dist: Real,
+        fid1: parry::shape::PackedFeatureId,
+        fid2: parry::shape::PackedFeatureId,
+        data: CompactContactData,
+    }
+
+    /// `recompute`: for a pair still awaiting its post-restore replay, whether this point's
+    /// tangent world vector awaits recomputation (it was encoded without one), which
+    /// reproduces the encoding it was restored from.
+    fn compact_point(
+        pt: &Contact,
+        tangent_basis: &(Vector, Vector),
+        recompute: Option<bool>,
+    ) -> CompactPoint {
+        // The tangent world vector is dropped when it bit-matches the recomputation
+        // the post-restore replay will perform; kept verbatim otherwise.
+        #[cfg(feature = "dim3")]
+        let tangent_world = if let Some(recompute) = recompute {
+            (!recompute).then_some(pt.data.warmstart_tangent_world)
+        } else {
+            let r = replay_tangent_world(&tangent_basis.0, &tangent_basis.1, &pt.data);
+            let w = pt.data.warmstart_tangent_world;
+            if r.x.to_bits() == w.x.to_bits()
+                && r.y.to_bits() == w.y.to_bits()
+                && r.z.to_bits() == w.z.to_bits()
+            {
+                None
+            } else {
+                Some(w)
+            }
+        };
+        #[cfg(feature = "dim2")]
+        let _ = (tangent_basis, recompute);
+        CompactPoint {
+            local_p1: pt.local_p1,
+            local_p2: pt.local_p2,
+            dist: pt.dist,
+            fid1: pt.fid1,
+            fid2: pt.fid2,
+            data: CompactContactData {
+                impulse: pt.data.impulse,
+                tangent_impulse: pt.data.tangent_impulse,
+                warmstart_impulse: pt.data.warmstart_impulse,
+                warmstart_tangent_impulse: pt.data.warmstart_tangent_impulse,
+                #[cfg(feature = "dim3")]
+                warmstart_twist_impulse: pt.data.warmstart_twist_impulse,
+                #[cfg(feature = "dim3")]
+                tangent_world,
+            },
+        }
+    }
+
+    /// Expands a compact point; the returned flag says whether the tangent world
+    /// vector must be recomputed by the post-restore replay.
+    fn expand_point(pt: CompactPoint) -> (Contact, bool) {
+        #[cfg(feature = "dim3")]
+        let (tangent_world, recompute) = match pt.data.tangent_world {
+            Some(w) => (w, false),
+            None => (Vector::ZERO, true),
+        };
+        #[cfg(feature = "dim2")]
+        let recompute = false;
+        (
+            Contact {
+                local_p1: pt.local_p1,
+                local_p2: pt.local_p2,
+                dist: pt.dist,
+                fid1: pt.fid1,
+                fid2: pt.fid2,
+                data: ContactData {
+                    impulse: pt.data.impulse,
+                    tangent_impulse: pt.data.tangent_impulse,
+                    warmstart_impulse: pt.data.warmstart_impulse,
+                    warmstart_tangent_impulse: pt.data.warmstart_tangent_impulse,
+                    #[cfg(feature = "dim3")]
+                    warmstart_twist_impulse: pt.data.warmstart_twist_impulse,
+                    #[cfg(feature = "dim3")]
+                    warmstart_tangent_world: tangent_world,
+                    solver_dp1: Vector::ZERO,
+                    solver_dp2: Vector::ZERO,
+                },
+            },
+            recompute,
+        )
+    }
+
+    #[derive(Serialize)]
+    enum SolverSer<'a> {
+        /// Verbatim solver data: hook-modified pairs, non-replayable body anchors,
+        /// missing recycle state, or an id too large for the compact form.
+        Stored {
+            normal: &'a Vector,
+            contacts: &'a SolverContacts,
+        },
+        /// One byte per solver contact (point id + is-new); everything else is
+        /// replayed on restore.
+        Replay { ids: Vec<u8> },
+    }
+
+    #[derive(Deserialize)]
+    enum SolverDe {
+        Stored {
+            normal: Vector,
+            contacts: SolverContacts,
+        },
+        Replay {
+            ids: Vec<u8>,
+        },
+    }
+
+    #[derive(Serialize)]
+    struct ManifoldDataSer<'a> {
+        rigid_body1: Option<RigidBodyHandle>,
+        rigid_body2: Option<RigidBodyHandle>,
+        solver_flags: SolverFlags,
+        solver_color: u8,
+        solver_body_ids: [u32; 2],
+        graph_pos: GraphPos,
+        solver: SolverSer<'a>,
+        relative_dominance: i16,
+        user_data: u32,
+        friction: Real,
+        restitution: Real,
+    }
+
+    #[derive(Deserialize)]
+    struct ManifoldDataDe {
+        rigid_body1: Option<RigidBodyHandle>,
+        rigid_body2: Option<RigidBodyHandle>,
+        solver_flags: SolverFlags,
+        solver_color: u8,
+        solver_body_ids: [u32; 2],
+        graph_pos: GraphPos,
+        solver: SolverDe,
+        relative_dominance: i16,
+        user_data: u32,
+        friction: Real,
+        restitution: Real,
+    }
+
+    #[derive(Serialize)]
+    enum PointsSer<'a> {
+        Stored(&'a PointVec),
+        Compact(Vec<CompactPoint>),
+    }
+
+    #[derive(Deserialize)]
+    #[allow(clippy::large_enum_variant)] // A short-lived deserialization temporary.
+    enum PointsDe {
+        Stored(PointVec),
+        Compact(Vec<CompactPoint>),
+    }
+
+    #[derive(Serialize)]
+    struct ManifoldSer<'a> {
+        points: PointsSer<'a>,
+        local_n1: &'a Vector,
+        local_n2: &'a Vector,
+        subshape1: u32,
+        subshape2: u32,
+        // The `SubshapePoses` box flattened through the public accessors (the type
+        // itself is not nameable from here); restoring through the setters is
+        // behaviorally identical and re-serializes to the same bytes.
+        subshape_pos1: Option<Pose>,
+        subshape_pos2: Option<Pose>,
+        data: ManifoldDataSer<'a>,
+    }
+
+    #[derive(Deserialize)]
+    struct ManifoldDe {
+        points: PointsDe,
+        local_n1: Vector,
+        local_n2: Vector,
+        subshape1: u32,
+        subshape2: u32,
+        subshape_pos1: Option<Pose>,
+        subshape_pos2: Option<Pose>,
+        data: ManifoldDataDe,
+    }
+
+    #[derive(Serialize)]
+    struct PairSer<'a> {
+        collider1: ColliderHandle,
+        collider2: ColliderHandle,
+        event_status: PairEventStatus,
+        contacts: ContactsSer<'a>,
+    }
+
+    /// Mirrors [`PairContacts`]; the soft candidates are rebuilt by the next update.
+    #[derive(Serialize)]
+    enum ContactsSer<'a> {
+        Rigid(RigidSer<'a>),
+        Soft { touching: bool },
+    }
+
+    #[derive(Serialize)]
+    struct RigidSer<'a> {
+        manifolds: Vec<ManifoldSer<'a>>,
+        solver_clusters: Vec<ManifoldSer<'a>>,
+        solver_color: u8,
+        solver_color_bodies: [u32; 2],
+        workspace: &'a Option<ContactManifoldsWorkspace>,
+        recycle_state: &'a Option<ContactRecycleState>,
+    }
+
+    #[derive(Deserialize)]
+    struct PairDe {
+        collider1: ColliderHandle,
+        collider2: ColliderHandle,
+        event_status: PairEventStatus,
+        contacts: ContactsDe,
+    }
+
+    #[derive(Deserialize)]
+    #[allow(clippy::large_enum_variant)] // Transient decode form, consumed right away.
+    enum ContactsDe {
+        Rigid(RigidDe),
+        Soft { touching: bool },
+    }
+
+    #[derive(Deserialize)]
+    struct RigidDe {
+        manifolds: Vec<ManifoldDe>,
+        solver_clusters: Vec<ManifoldDe>,
+        solver_color: u8,
+        solver_color_bodies: [u32; 2],
+        workspace: Option<ContactManifoldsWorkspace>,
+        recycle_state: Option<ContactRecycleState>,
+    }
+
+    fn ids_fit(manifold: &ContactManifold) -> bool {
+        manifold
+            .data
+            .solver_contacts
+            .iter()
+            .all(|c| (c.contact_id[0] & !NEW_CONTACT_BIT) < ID_NEW_BIT as ContactId)
+    }
+
+    /// `pending`: the points awaiting tangent recomputation, for a pair not replayed yet.
+    fn manifold_ser<'a>(
+        manifold: &'a ContactManifold,
+        replay: bool,
+        pending: Option<&[u32]>,
+    ) -> ManifoldSer<'a> {
+        // Exhaustive on both structs: a new field in parry's manifold or in
+        // `ContactManifoldData` fails to compile here until the repr carries it.
+        let parry::query::ContactManifold {
+            points,
+            local_n1,
+            local_n2,
+            subshape1,
+            subshape2,
+            subshape_poses: _,
+            data,
+        } = manifold;
+        let ContactManifoldData {
+            rigid_body1,
+            rigid_body2,
+            solver_flags,
+            solver_color,
+            solver_body_ids,
+            graph_pos,
+            normal,
+            solver_contacts,
+            relative_dominance,
+            user_data,
+            friction,
+            restitution,
+        } = data;
+        let solver = if replay {
+            SolverSer::Replay {
+                ids: solver_contacts
+                    .iter()
+                    .map(|c| compact_id(c.contact_id[0]))
+                    .collect(),
+            }
+        } else {
+            SolverSer::Stored {
+                normal,
+                contacts: solver_contacts,
+            }
+        };
+        #[cfg(feature = "dim3")]
+        let tangent_basis = replay_tangent_basis(normal);
+        #[cfg(feature = "dim2")]
+        let tangent_basis = (Vector::ZERO, Vector::ZERO);
+        ManifoldSer {
+            points: if replay {
+                PointsSer::Compact(
+                    points
+                        .iter()
+                        .enumerate()
+                        .map(|(i, pt)| {
+                            let recompute = pending.map(|p| p.contains(&(i as u32)));
+                            compact_point(pt, &tangent_basis, recompute)
+                        })
+                        .collect(),
+                )
+            } else {
+                PointsSer::Stored(points)
+            },
+            local_n1,
+            local_n2,
+            subshape1: *subshape1,
+            subshape2: *subshape2,
+            subshape_pos1: manifold.subshape_pos1().copied(),
+            subshape_pos2: manifold.subshape_pos2().copied(),
+            data: ManifoldDataSer {
+                rigid_body1: *rigid_body1,
+                rigid_body2: *rigid_body2,
+                solver_flags: *solver_flags,
+                solver_color: *solver_color,
+                solver_body_ids: *solver_body_ids,
+                graph_pos: *graph_pos,
+                solver,
+                relative_dominance: *relative_dominance,
+                user_data: *user_data,
+                friction: *friction,
+                restitution: *restitution,
+            },
+        }
+    }
+
+    fn manifold_de<E: serde::de::Error>(
+        repr: ManifoldDe,
+    ) -> Result<(ContactManifold, Vec<u32>), E> {
+        let ManifoldDataDe {
+            rigid_body1,
+            rigid_body2,
+            solver_flags,
+            solver_color,
+            solver_body_ids,
+            graph_pos,
+            solver,
+            relative_dominance,
+            user_data,
+            friction,
+            restitution,
+        } = repr.data;
+        let (normal, solver_contacts) = match solver {
+            SolverDe::Stored { normal, contacts } => (normal, contacts),
+            SolverDe::Replay { ids } => {
+                let mut contacts = SolverContacts::new();
+                for id in ids {
+                    let stub = SolverContact {
+                        contact_id: [expand_id(id)],
+                        anchor1: Vector::ZERO,
+                        anchor2: Vector::ZERO,
+                        dist: 0.0,
+                        tangent_velocity: Default::default(),
+                        #[cfg(feature = "dim3")]
+                        padding: Default::default(),
+                    };
+                    #[cfg(feature = "dim2")]
+                    contacts
+                        .try_push(stub)
+                        .map_err(|_| E::custom("too many solver contacts"))?;
+                    #[cfg(feature = "dim3")]
+                    contacts.push(stub);
+                }
+                (Vector::ZERO, contacts)
+            }
+        };
+        let mut recompute_tangent = Vec::new();
+        let points = match repr.points {
+            PointsDe::Stored(points) => points,
+            PointsDe::Compact(compact) => {
+                let mut points = PointVec::new();
+                for (i, pt) in compact.into_iter().enumerate() {
+                    let (pt, recompute) = expand_point(pt);
+                    if recompute {
+                        recompute_tangent.push(i as u32);
+                    }
+                    #[cfg(feature = "dim2")]
+                    points
+                        .try_push(pt)
+                        .map_err(|_| E::custom("too many manifold points"))?;
+                    #[cfg(feature = "dim3")]
+                    points.push(pt);
+                }
+                points
+            }
+        };
+        let mut manifold = ContactManifold {
+            points,
+            local_n1: repr.local_n1,
+            local_n2: repr.local_n2,
+            subshape1: repr.subshape1,
+            subshape2: repr.subshape2,
+            subshape_poses: None,
+            data: ContactManifoldData {
+                rigid_body1,
+                rigid_body2,
+                solver_flags,
+                solver_color,
+                solver_body_ids,
+                graph_pos,
+                normal,
+                solver_contacts,
+                relative_dominance,
+                user_data,
+                friction,
+                restitution,
+            },
+        };
+        manifold.set_subshape_pos1(repr.subshape_pos1);
+        manifold.set_subshape_pos2(repr.subshape_pos2);
+        Ok((manifold, recompute_tangent))
+    }
+
+    impl Serialize for ContactPair {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            // Exhaustive destructuring: a field added later must be classified here.
+            let ContactPair {
+                collider1,
+                collider2,
+                event_status,
+                contacts,
+            } = self;
+            let contacts = match contacts {
+                PairContacts::Rigid(RigidPairContacts {
+                    manifolds,
+                    solver_clusters,
+                    solver_color,
+                    solver_color_bodies,
+                    workspace,
+                    recycle_state,
+                    // Rebuilt by every update, or replay bookkeeping.
+                    solver_clusters_prev: _,
+                    soft: _,
+                    pending_replay,
+                }) => {
+                    // Cluster point indices can exceed the compact form's 7 bits (up to 255
+                    // points per cluster), in which case the whole pair falls back to the
+                    // verbatim encoding.
+                    let replay = recycle_state.is_some_and(|rs| rs.replay.replayable)
+                        && manifolds.iter().all(ids_fit)
+                        && solver_clusters.iter().all(ids_fit);
+                    // Restored but not replayed yet: reproduce the encoding it came from.
+                    let pending = pending_replay
+                        .as_deref()
+                        .filter(|_| replay)
+                        .map(|p| &p.recompute_tangent);
+                    ContactsSer::Rigid(RigidSer {
+                        manifolds: manifolds
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| {
+                                manifold_ser(
+                                    m,
+                                    replay,
+                                    pending.and_then(|p| p.get(i)).map(|p| &p[..]),
+                                )
+                            })
+                            .collect(),
+                        solver_clusters: solver_clusters
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| {
+                                let i = i + manifolds.len();
+                                manifold_ser(
+                                    m,
+                                    replay,
+                                    pending.and_then(|p| p.get(i)).map(|p| &p[..]),
+                                )
+                            })
+                            .collect(),
+                        solver_color: *solver_color,
+                        solver_color_bodies: *solver_color_bodies,
+                        workspace,
+                        recycle_state,
+                    })
+                }
+                PairContacts::Soft {
+                    touching,
+                    candidates: _,
+                } => ContactsSer::Soft {
+                    touching: *touching,
+                },
+            };
+            PairSer {
+                collider1: *collider1,
+                collider2: *collider2,
+                event_status: *event_status,
+                contacts,
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for ContactPair {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let repr = PairDe::deserialize(deserializer)?;
+            let contacts = match repr.contacts {
+                ContactsDe::Rigid(rigid) => {
+                    let compact = rigid
+                        .manifolds
+                        .iter()
+                        .chain(rigid.solver_clusters.iter())
+                        .any(|m| matches!(m.points, PointsDe::Compact(_)));
+                    let mut recompute_tangent = Vec::new();
+                    let mut convert =
+                        |manifolds: Vec<ManifoldDe>| -> Result<Vec<ContactManifold>, D::Error> {
+                            manifolds
+                                .into_iter()
+                                .map(|m| {
+                                    let (m, recompute) = manifold_de(m)?;
+                                    recompute_tangent.push(recompute);
+                                    Ok(m)
+                                })
+                                .collect()
+                        };
+                    let manifolds = convert(rigid.manifolds)?;
+                    let solver_clusters = convert(rigid.solver_clusters)?;
+                    let pending_replay =
+                        compact.then(|| Box::new(PendingReplay { recompute_tangent }));
+                    PairContacts::Rigid(RigidPairContacts {
+                        manifolds,
+                        solver_clusters,
+                        solver_clusters_prev: Vec::new(),
+                        solver_color: rigid.solver_color,
+                        solver_color_bodies: rigid.solver_color_bodies,
+                        workspace: rigid.workspace,
+                        recycle_state: rigid.recycle_state,
+                        soft: None,
+                        pending_replay,
+                    })
+                }
+                ContactsDe::Soft { touching } => PairContacts::Soft {
+                    touching,
+                    candidates: Default::default(),
+                },
+            };
+            Ok(ContactPair {
+                collider1: repr.collider1,
+                collider2: repr.collider2,
+                event_status: repr.event_status,
+                contacts,
+            })
+        }
     }
 }
 

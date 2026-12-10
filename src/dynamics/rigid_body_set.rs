@@ -76,6 +76,9 @@ pub struct RigidBodySet {
     pub(crate) modified_bodies: ModifiedRigidBodies,
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     pub(crate) default_fixed: RigidBody,
+    #[cfg(feature = "serde-serialize")]
+    #[serde(skip)]
+    change_tracker: crate::data::delta::ChangeTracker,
 }
 
 impl RigidBodySet {
@@ -88,6 +91,8 @@ impl RigidBodySet {
             bodies: Arena::new(),
             modified_bodies: ModifiedObjects::default(),
             default_fixed: RigidBodyBuilder::fixed().build(),
+            #[cfg(feature = "serde-serialize")]
+            change_tracker: Default::default(),
         }
     }
 
@@ -107,6 +112,8 @@ impl RigidBodySet {
             bodies: Arena::with_capacity(capacity),
             modified_bodies: ModifiedRigidBodies::with_capacity(capacity),
             default_fixed: RigidBodyBuilder::fixed().build(),
+            #[cfg(feature = "serde-serialize")]
+            change_tracker: Default::default(),
         }
     }
 
@@ -357,6 +364,16 @@ impl RigidBodySet {
         &mut self.bodies[handle.0]
     }
 
+    /// Like [`Self::index_mut_internal`] without stamping the slot for snapshot deltas.
+    ///
+    /// For the parallel loops writing disjoint slots through a shared pointer; their writes
+    /// are stamped by the pipeline's active-set stamping instead.
+    pub(crate) fn index_mut_unstamped(&mut self, handle: RigidBodyHandle) -> &mut RigidBody {
+        self.bodies
+            .get_mut_unstamped(handle.0)
+            .expect("No element at index")
+    }
+
     // Just a very long name instead of `.get_mut` to make sure
     // this is really the method we wanted to use instead of `get_mut_internal`.
     pub(crate) fn get_mut_internal_with_modification_tracking(
@@ -405,12 +422,10 @@ impl RigidBodySet {
     /// ```
     #[cfg(not(feature = "dev-remove-slow-accessors"))]
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (RigidBodyHandle, &mut RigidBody)> {
-        self.modified_bodies.clear();
         let modified_bodies = &mut self.modified_bodies;
         self.bodies.iter_mut().map(move |(h, b)| {
-            // NOTE: using `push_unchecked` because we just cleared `modified_bodies`
-            //       before iterating.
-            modified_bodies.push_unchecked(RigidBodyHandle(h), b);
+            // Lazily: a partially consumed iterator must not drop already-listed bodies.
+            modified_bodies.push_once(RigidBodyHandle(h), b);
             (RigidBodyHandle(h), b)
         })
     }
@@ -460,5 +475,56 @@ impl IndexMut<RigidBodyHandle> for RigidBodySet {
         let rb = &mut self.bodies[handle.0];
         self.modified_bodies.push_once(handle, rb);
         rb
+    }
+}
+
+#[cfg(feature = "serde-serialize")]
+mod snapshot_delta {
+    use super::*;
+    use crate::data::arena::ArenaDelta;
+    use crate::data::delta::{ChangeTracker, DeltaComponent, DeltaError};
+
+    /// The content of a [`RigidBodySet`] delta.
+    #[doc(hidden)]
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct RigidBodySetDelta {
+        bodies: ArenaDelta<RigidBody>,
+        modified_bodies: ModifiedRigidBodies,
+    }
+
+    impl DeltaComponent for RigidBodySet {
+        type Payload = RigidBodySetDelta;
+
+        fn change_tracker_mut(&mut self) -> &mut ChangeTracker {
+            &mut self.change_tracker
+        }
+
+        fn change_tracker(&self) -> &ChangeTracker {
+            &self.change_tracker
+        }
+
+        fn set_stamp_tick(&mut self, now: u32) {
+            self.bodies.stamps.set_now(now);
+        }
+
+        fn collect_delta(&self, since: Option<u32>) -> RigidBodySetDelta {
+            // Exhaustive: a field added later must be classified here (sent by deltas, or not state).
+            let RigidBodySet {
+                bodies: _,
+                modified_bodies: _,
+                default_fixed: _,
+                change_tracker: _,
+            } = self;
+            RigidBodySetDelta {
+                bodies: self.bodies.collect_delta(since),
+                modified_bodies: self.modified_bodies.clone(),
+            }
+        }
+
+        fn apply_delta_payload(&mut self, delta: RigidBodySetDelta) -> Result<(), DeltaError> {
+            self.bodies.apply_delta(delta.bodies)?;
+            self.modified_bodies = delta.modified_bodies;
+            Ok(())
+        }
     }
 }

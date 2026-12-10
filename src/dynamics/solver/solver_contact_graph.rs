@@ -210,6 +210,16 @@ impl SolverContactGraph {
         self.buckets.iter().map(|b| b.len()).sum()
     }
 
+    /// Every bucket (colors, then the generic list), in storage order.
+    pub(crate) fn raw_buckets(&self) -> &[Vec<ContactRef>] {
+        &self.buckets
+    }
+
+    #[cfg(feature = "serde-serialize")]
+    pub(crate) fn raw_buckets_mut(&mut self) -> &mut Vec<Vec<ContactRef>> {
+        &mut self.buckets
+    }
+
     /// Iterates every non-empty two-body color bucket as `(color, &[ContactRef])`, skipping the
     /// generic list. Colors below [`crate::geometry::SOLVER_COLOR_OVERFLOW`] are body-disjoint;
     /// the overflow color's bucket may share bodies.

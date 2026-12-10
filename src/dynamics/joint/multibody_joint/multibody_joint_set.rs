@@ -59,20 +59,95 @@ pub struct MultibodyJointSet {
     // NOTE: this is mostly for the island extraction. So perhaps we won’t need
     //       that any more in the future when we improve our island builder.
     pub(crate) connectivity_graph: InteractionGraph<RigidBodyHandle, ()>,
+    /// Serialized in sorted order (hash-set iteration order is insertion-history
+    /// dependent, and two snapshots of identical state must hold identical bytes).
+    #[cfg_attr(
+        feature = "serde-serialize",
+        serde(
+            serialize_with = "crate::dynamics::joint::pending::serialize_sorted_wake_ups",
+            deserialize_with = "crate::utils::serde::deserialize_from_vec"
+        )
+    )]
     pub(crate) to_wake_up: HashSet<RigidBodyHandle>,
     /// A set of rigid-body pairs to join in the island manager during the next timestep.
+    /// Serialized in sorted order, like `to_wake_up`.
+    #[cfg_attr(
+        feature = "serde-serialize",
+        serde(
+            serialize_with = "crate::dynamics::joint::pending::serialize_sorted_joins",
+            deserialize_with = "crate::utils::serde::deserialize_from_vec"
+        )
+    )]
     pub(crate) to_join: HashSet<(RigidBodyHandle, RigidBodyHandle)>,
     /// Multibodies whose structure changed (created, merged, split, removed):
     /// the persistent islands update each one's internal connectivity chain
     /// at the start of the next timestep, in order. Ids of *removed*
     /// multibodies are pushed too (the update then only unlinks).
-    #[cfg_attr(feature = "serde-serialize", serde(skip))]
     pub(crate) island_chain_events: Vec<MultibodyIndex>,
     /// Epoch bumped whenever a rigid-body's multibody membership can change
     /// (multibody joint insertion/removal). Lets the narrow-phase's persistent
     /// solver contact graph detect that its two-body vs. generic (multibody)
     /// manifold classification may be stale and must be rebuilt.
     pub(crate) topology_epoch: u32,
+    /// The multibodies whose jacobians and mass matrices a deserialization or a delta left
+    /// empty (see [`Self::rebuild_derived_data`]).
+    #[cfg(feature = "serde-serialize")]
+    #[serde(skip, default = "all_stale")]
+    stale_derived: crate::data::delta::StaleSlots,
+    /// The multibodies handed out mutably since the last forward-kinematics pass.
+    #[cfg(feature = "serde-serialize")]
+    #[serde(skip)]
+    pub(crate) fk_touched: FkTouched,
+    #[cfg(feature = "serde-serialize")]
+    #[serde(skip)]
+    change_tracker: crate::data::delta::ChangeTracker,
+}
+
+#[cfg(feature = "serde-serialize")]
+fn all_stale() -> crate::data::delta::StaleSlots {
+    crate::data::delta::StaleSlots::All
+}
+
+/// The multibodies the user may have edited since the last forward-kinematics pass: that pass
+/// must stamp them for snapshot deltas even when they sleep.
+#[cfg(feature = "serde-serialize")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FkTouched {
+    slots: Vec<bool>,
+    all: bool,
+    /// The set's `topology_epoch` at the last pass: structural changes touch every multibody.
+    topology_epoch: u32,
+}
+
+#[cfg(feature = "serde-serialize")]
+impl FkTouched {
+    pub(crate) fn touch(&mut self, slot: u32) {
+        let slot = slot as usize;
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, false);
+        }
+        self.slots[slot] = true;
+    }
+
+    pub(crate) fn touch_all(&mut self) {
+        self.all = true;
+    }
+
+    /// Starts a pass: whether every multibody counts as touched.
+    pub(crate) fn begin(&self, topology_epoch: u32) -> bool {
+        self.all || self.topology_epoch != topology_epoch
+    }
+
+    pub(crate) fn is_touched(&self, slot: u32) -> bool {
+        self.slots.get(slot as usize).copied().unwrap_or(false)
+    }
+
+    /// Ends a pass: nothing is touched anymore.
+    pub(crate) fn end(&mut self, topology_epoch: u32) {
+        self.slots.clear();
+        self.all = false;
+        self.topology_epoch = topology_epoch;
+    }
 }
 
 impl MultibodyJointSet {
@@ -86,6 +161,12 @@ impl MultibodyJointSet {
             to_join: HashSet::default(),
             island_chain_events: Vec::new(),
             topology_epoch: 0,
+            #[cfg(feature = "serde-serialize")]
+            stale_derived: Default::default(),
+            #[cfg(feature = "serde-serialize")]
+            fk_touched: Default::default(),
+            #[cfg(feature = "serde-serialize")]
+            change_tracker: Default::default(),
         }
     }
 
@@ -318,15 +399,21 @@ impl MultibodyJointSet {
     /// `MultibodyJointSet`.
     pub fn get_multibody_mut(&mut self, index: MultibodyIndex) -> Option<&mut Multibody> {
         // TODO: modification tracking.
-        self.multibodies.get_mut(index.0)
+        let multibody = self.multibodies.get_mut(index.0)?;
+        #[cfg(feature = "serde-serialize")]
+        self.fk_touched.touch(index.0.into_raw_parts().0);
+        Some(multibody)
     }
 
     /// Gets a mutable reference to a multibody, based on its temporary index.
     ///
-    /// This method will bypass any modification-detection automatically done by the
-    /// `MultibodyJointSet`.
+    /// Like [`Self::get_multibody_mut`], it records the multibody as edited for snapshot deltas
+    /// (the solver calls it on every awake multibody anyway).
     pub fn get_multibody_mut_internal(&mut self, index: MultibodyIndex) -> Option<&mut Multibody> {
-        self.multibodies.get_mut(index.0)
+        let multibody = self.multibodies.get_mut(index.0)?;
+        #[cfg(feature = "serde-serialize")]
+        self.fk_touched.touch(index.0.into_raw_parts().0);
+        Some(multibody)
     }
 
     /// Gets a reference to the multibody identified by its `handle`.
@@ -339,6 +426,8 @@ impl MultibodyJointSet {
     /// Gets a mutable reference to the multibody identified by its `handle`.
     pub fn get_mut(&mut self, handle: MultibodyJointHandle) -> Option<(&mut Multibody, usize)> {
         let link = self.rb2mb.get(handle.0)?;
+        #[cfg(feature = "serde-serialize")]
+        self.fk_touched.touch(link.multibody.0.into_raw_parts().0);
         let multibody = self.multibodies.get_mut(link.multibody.0)?;
         Some((multibody, link.id))
     }
@@ -352,6 +441,8 @@ impl MultibodyJointSet {
     ) -> Option<(&mut Multibody, usize)> {
         // TODO: modification tracking?
         let link = self.rb2mb.get(handle.0)?;
+        #[cfg(feature = "serde-serialize")]
+        self.fk_touched.touch(link.multibody.0.into_raw_parts().0);
         let multibody = self.multibodies.get_mut(link.multibody.0)?;
         Some((multibody, link.id))
     }
@@ -477,3 +568,190 @@ impl core::ops::Index<MultibodyIndex> for MultibodyJointSet {
 //         &self.multibodies[index.0]
 //     }
 // }
+
+#[cfg(feature = "serde-serialize")]
+mod snapshot_delta {
+    use super::*;
+    use crate::data::arena::ArenaDelta;
+    use crate::data::coarena::CoarenaDelta;
+    use crate::data::delta::{ChangeTracker, DeltaComponent, DeltaError};
+    use crate::data::graph::GraphDelta;
+
+    impl MultibodyJointSet {
+        /// Rebuilds the multibodies' jacobians and mass matrices, which a deserialization or a
+        /// delta leaves empty until the next step. Restoring a `PhysicsWorld` calls it.
+        ///
+        /// `dt` is the solver substep length. The matrices are computed at the restored
+        /// configuration, while the original's date from the last substep; the next step
+        /// recomputes them either way (simulation never reads the old ones).
+        pub fn rebuild_derived_data(
+            &mut self,
+            bodies: &crate::dynamics::RigidBodySet,
+            dt: crate::math::Real,
+        ) {
+            use crate::data::delta::StaleSlots;
+            // Only non-serialized fields change: nothing to stamp.
+            match core::mem::take(&mut self.stale_derived) {
+                StaleSlots::None => {}
+                StaleSlots::All => {
+                    let (multibodies, _) = self.multibodies.iter_mut_unstamped();
+                    for (_, multibody) in multibodies {
+                        multibody.rebuild_derived_data(dt, bodies);
+                    }
+                }
+                StaleSlots::Some(patched) => {
+                    for i in patched {
+                        if let Some(mb) = self.multibodies.get_unknown_gen_mut_unstamped(i) {
+                            mb.rebuild_derived_data(dt, bodies);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The content of a [`MultibodyJointSet`] delta.
+    #[doc(hidden)]
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct MultibodyJointSetDelta {
+        multibodies: ArenaDelta<Multibody>,
+        rb2mb: CoarenaDelta<MultibodyLinkId>,
+        connectivity_graph: GraphDelta<RigidBodyHandle, ()>,
+        to_wake_up: Vec<RigidBodyHandle>,
+        to_join: Vec<(RigidBodyHandle, RigidBodyHandle)>,
+        island_chain_events: Vec<MultibodyIndex>,
+        topology_epoch: u32,
+    }
+
+    impl DeltaComponent for MultibodyJointSet {
+        type Payload = MultibodyJointSetDelta;
+
+        fn change_tracker_mut(&mut self) -> &mut ChangeTracker {
+            &mut self.change_tracker
+        }
+
+        fn change_tracker(&self) -> &ChangeTracker {
+            &self.change_tracker
+        }
+
+        fn set_stamp_tick(&mut self, now: u32) {
+            self.multibodies.stamps.set_now(now);
+            self.rb2mb.stamps.set_now(now);
+            self.connectivity_graph.graph.set_stamp_tick(now);
+        }
+
+        fn collect_delta(&self, since: Option<u32>) -> MultibodyJointSetDelta {
+            // Exhaustive: a field added later must be classified here (sent by deltas, or not state).
+            let MultibodyJointSet {
+                multibodies: _,
+                rb2mb: _,
+                connectivity_graph: _,
+                to_wake_up: _,
+                to_join: _,
+                island_chain_events: _,
+                topology_epoch: _,
+                stale_derived: _,
+                fk_touched: _,
+                change_tracker: _,
+            } = self;
+            let to_wake_up = crate::dynamics::sorted_wake_ups(&self.to_wake_up);
+            let to_join = crate::dynamics::sorted_joins(&self.to_join);
+            MultibodyJointSetDelta {
+                multibodies: self.multibodies.collect_delta(since),
+                rb2mb: self.rb2mb.collect_delta(since),
+                connectivity_graph: self.connectivity_graph.graph.collect_delta(since),
+                to_wake_up,
+                to_join,
+                island_chain_events: self.island_chain_events.clone(),
+                topology_epoch: self.topology_epoch,
+            }
+        }
+
+        fn apply_delta_payload(&mut self, delta: MultibodyJointSetDelta) -> Result<(), DeltaError> {
+            let capacity = self
+                .multibodies
+                .capacity()
+                .max(delta.multibodies.slot_indices().count());
+            self.stale_derived
+                .extend(delta.multibodies.slot_indices(), capacity);
+            self.fk_touched.touch_all();
+            self.multibodies.apply_delta(delta.multibodies)?;
+            self.rb2mb.apply_delta(delta.rb2mb)?;
+            self.connectivity_graph.graph.apply_delta(
+                delta.connectivity_graph,
+                RigidBodyHandle::invalid,
+                || (),
+            )?;
+            self.to_wake_up = delta.to_wake_up.into_iter().collect();
+            self.to_join = delta.to_join.into_iter().collect();
+            self.island_chain_events = delta.island_chain_events;
+            self.topology_epoch = delta.topology_epoch;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(test, feature = "serde-serialize"))]
+mod test {
+    use super::*;
+    use crate::data::arena::Index;
+
+    /// Restores rebuild the mass matrices with the solver's substep dt, not the step's.
+    #[cfg(feature = "dim3")]
+    #[test]
+    fn restored_mass_matrices_use_the_substep_dt() {
+        use crate::prelude::*;
+
+        // Extra solver iterations add substeps to the multibody's group.
+        for extra in [0, 3] {
+            let mut world = PhysicsWorld::new();
+            world.gravity = Vector::ZERO;
+            let root = world.insert_body(RigidBodyBuilder::fixed());
+            let link = world.insert_body(
+                RigidBodyBuilder::dynamic()
+                    .translation(Vector::new(1.0, 0.0, 0.0))
+                    .angvel(Vector::new(0.0, 20.0, 0.0))
+                    .additional_solver_iterations(extra)
+                    .additional_mass_properties(MassProperties::new(
+                        Vector::ZERO,
+                        1.0,
+                        Vector::new(1.0, 2.0, 3.0),
+                    )),
+            );
+            let joint =
+                RevoluteJointBuilder::new(Vector::Y).local_anchor2(Vector::new(-1.0, 0.0, 0.0));
+            world.insert_multibody_joint(root, link, joint);
+            world.step();
+
+            let index = world
+                .multibody_joints
+                .rigid_body_link(link)
+                .unwrap()
+                .multibody;
+            let mut expected = world.multibody_joints.get_multibody(index).unwrap().clone();
+            let params = world.integration_parameters;
+            expected.update_mass_matrix(
+                params.dt / (params.num_solver_iterations + extra) as Real,
+                &world.bodies,
+            );
+            world.multibody_joints.stale_derived = crate::data::delta::StaleSlots::All;
+            world.components_mut().rebuild_derived_state();
+            let rebuilt = world.multibody_joints.get_multibody(index).unwrap();
+            assert_eq!(
+                rebuilt.inv_augmented_mass().lu_internal(),
+                expected.inv_augmented_mass().lu_internal(),
+                "extra solver iterations: {extra}"
+            );
+        }
+    }
+
+    /// A bogus index is a miss: it must not grow the edit tracking to its size.
+    #[test]
+    fn bogus_multibody_index_is_a_cheap_miss() {
+        let mut multibody_joints = MultibodyJointSet::new();
+        let bogus = MultibodyIndex(Index::from_raw_parts(u32::MAX - 1, 0));
+        assert!(multibody_joints.get_multibody_mut(bogus).is_none());
+        assert!(multibody_joints.get_multibody_mut_internal(bogus).is_none());
+        assert!(multibody_joints.fk_touched.slots.is_empty());
+    }
+}

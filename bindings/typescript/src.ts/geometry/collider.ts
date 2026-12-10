@@ -184,10 +184,18 @@ export class Collider {
     /** @internal */
     public finalizeDeserialization(bodies: RigidBodySet) {
         if (this.handle != null) {
-            this._parent = bodies.get(
-                this.colliderSet.raw.coParent(this.handle),
-            );
+            this._parent = this.lookUpParent(bodies);
         }
+    }
+
+    /** @internal */
+    public refreshParent(bodies: RigidBodySet) {
+        this._parent = this.lookUpParent(bodies);
+    }
+
+    private lookUpParent(bodies: RigidBodySet): RigidBody | null {
+        // `bodies.get` returns null for the undefined handle of a parentless collider.
+        return bodies.get(this.colliderSet.raw.coParent(this.handle));
     }
 
     private ensureShapeIsCached() {

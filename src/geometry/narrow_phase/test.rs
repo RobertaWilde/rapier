@@ -290,3 +290,197 @@ pub fn collider_set_parent_no_self_intersection() {
         "There should be a contact manifold."
     );
 }
+
+/// Removing a collider releases the solver colours of its contact pairs: every body's colour
+/// mask stays the union of the colours of its live pairs.
+#[test]
+pub fn collider_removal_releases_solver_colors() {
+    use crate::geometry::contact_pair::SOLVER_COLOR_OVERFLOW;
+    use crate::pipeline::PhysicsWorld;
+
+    let mut world = PhysicsWorld::new();
+    world.insert(
+        RigidBodyBuilder::fixed().translation(Vector::new(0.0, -0.5, 0.0)),
+        ColliderBuilder::cuboid(10.0, 0.5, 10.0),
+    );
+    let mut colliders = Vec::new();
+    for k in 0..4 {
+        let (_, co) = world.insert(
+            RigidBodyBuilder::dynamic().translation(Vector::new(
+                0.0,
+                0.5 + k as crate::math::Real,
+                0.0,
+            )),
+            ColliderBuilder::cuboid(0.5, 0.5, 0.5),
+        );
+        colliders.push(co);
+    }
+    for _ in 0..30 {
+        world.step();
+    }
+
+    world.remove_collider(colliders[2]);
+    world.step();
+
+    let np = &world.narrow_phase;
+    let mut expected = std::vec![0u128; np.body_solver_color_masks.len()];
+    for pair in np.contact_graph.interactions() {
+        let Some(rigid) = pair.rigid() else { continue };
+        if rigid.solver_color < SOLVER_COLOR_OVERFLOW {
+            for id in rigid.solver_color_bodies {
+                if id != u32::MAX {
+                    expected[id as usize] |= 1u128 << rigid.solver_color;
+                }
+            }
+        }
+    }
+    assert_eq!(np.body_solver_color_masks, expected);
+}
+
+/// The collision pipeline never reconciles contact-force events, so the per-step force-event
+/// flags of user-modified colliders must not accumulate.
+#[test]
+pub fn collision_pipeline_does_not_accumulate_force_event_flags() {
+    use crate::dynamics::{IslandManager, RigidBodySet};
+    use crate::geometry::ColliderSet;
+    use crate::pipeline::CollisionPipeline;
+
+    let mut pipeline = CollisionPipeline::new();
+    let mut islands = IslandManager::new();
+    let mut broad_phase = DefaultBroadPhase::new();
+    let mut narrow_phase = NarrowPhase::new();
+    let mut bodies = RigidBodySet::new();
+    let mut colliders = ColliderSet::new();
+    colliders.insert(ColliderBuilder::cuboid(1.0, 1.0, 1.0));
+    let body = bodies.insert(RigidBodyBuilder::dynamic());
+    let moving = colliders.insert_with_parent(ColliderBuilder::ball(0.5), body, &mut bodies);
+
+    for i in 0..100 {
+        colliders[moving].set_translation(Vector::new(
+            0.0,
+            0.5 + i as crate::math::Real * 1.0e-3,
+            0.0,
+        ));
+        pipeline.step(
+            0.0,
+            &mut islands,
+            &mut broad_phase,
+            &mut narrow_phase,
+            &mut bodies,
+            &mut colliders,
+            &(),
+            &(),
+        );
+    }
+    assert!(narrow_phase.force_event_flagged.len() <= 1);
+}
+
+/// The recycle state's relative pose is not serialized but recomputed from the stored collider
+/// poses: it must come back bit for bit.
+#[cfg(feature = "serde-serialize")]
+#[test]
+fn restored_recycle_states_keep_their_relative_pose() {
+    use crate::math::Real;
+    let mut world = crate::pipeline::PhysicsWorld::new();
+    world.insert(
+        RigidBodyBuilder::fixed().translation(Vector::new(0.0, -0.5, 0.0)),
+        ColliderBuilder::cuboid(5.0, 0.5, 5.0),
+    );
+    for i in 0..6 {
+        world.insert(
+            RigidBodyBuilder::dynamic()
+                .translation(Vector::new(
+                    i as Real * 0.7 - 2.0,
+                    0.6 + i as Real * 1.1,
+                    0.1,
+                ))
+                .rotation(Vector::new(0.1 * i as Real, 0.2, 0.3)),
+            ColliderBuilder::cuboid(0.5, 0.5, 0.5),
+        );
+    }
+    for _ in 0..40 {
+        world.step();
+    }
+    let bytes = bincode::serialize(&world.narrow_phase).unwrap();
+    let restored: NarrowPhase = bincode::deserialize(&bytes).unwrap();
+    let bits = |pose: &crate::math::Pose| {
+        let (t, r) = (pose.translation, pose.rotation);
+        let r = [r.x, r.y, r.z, r.w];
+        (t.to_array().map(Real::to_bits), r.map(Real::to_bits))
+    };
+    let mut checked = 0;
+    for (a, b) in world
+        .narrow_phase
+        .contact_graph
+        .graph
+        .edges
+        .iter()
+        .zip(restored.contact_graph.graph.edges.iter())
+    {
+        let states = (a.weight.rigid(), b.weight.rigid());
+        if let (Some(a), Some(b)) = states {
+            if let (Some(a), Some(b)) = (&a.recycle_state, &b.recycle_state) {
+                assert_eq!(bits(&a.pos12), bits(&b.pos12));
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0);
+}
+
+/// A clustered pair's plain manifolds keep the warm-start tangents the solver last wrote: the
+/// clustered update leaves them as they are (they seed a later declustering).
+#[test]
+fn clustered_updates_keep_plain_warmstart_tangents() {
+    let mut world = crate::pipeline::PhysicsWorld::new();
+    let (n, s) = (8u32, 1.0);
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for i in 0..=n {
+        for j in 0..=n {
+            vertices.push(Vector::new(i as f32 * s - 4.0, 0.0, j as f32 * s - 4.0));
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let a = i * (n + 1) + j;
+            indices.push([a, a + 1, a + n + 1]);
+            indices.push([a + 1, a + n + 2, a + n + 1]);
+        }
+    }
+    // The box first: it is the pairs' first collider, whose rotation gives the normals.
+    let (body, _) = world.insert(
+        RigidBodyBuilder::dynamic()
+            .translation(Vector::new(0.3, 0.5, 0.2))
+            .can_sleep(false),
+        ColliderBuilder::cuboid(1.5, 0.5, 1.5),
+    );
+    world.insert_collider(ColliderBuilder::trimesh(vertices, indices).unwrap(), None);
+    // Unclustered first, so the plain manifolds hold the solver's warm-start data.
+    world.integration_parameters.contact_clustering = false;
+    for _ in 0..30 {
+        world.step();
+    }
+    world.integration_parameters.contact_clustering = true;
+    world.integration_parameters.contact_recycling = false;
+    world.step();
+    let tangents = |world: &crate::pipeline::PhysicsWorld| -> Vec<[u32; 3]> {
+        world
+            .narrow_phase
+            .contact_pairs()
+            .filter_map(|pair| pair.rigid())
+            .filter(|rigid| !rigid.solver_clusters.is_empty())
+            .flat_map(|rigid| rigid.manifolds.iter())
+            .flat_map(|m| m.points.iter())
+            .map(|pt| pt.data.warmstart_tangent_world.to_array().map(f32::to_bits))
+            .collect()
+    };
+    let before = tangents(&world);
+    assert!(!before.is_empty(), "no clustered pair in the scene");
+    // The box tilts: a recomputation from the new normals would change the tangents.
+    world.bodies[body].set_angvel(Vector::new(0.05, 0.0, 0.03), true);
+    for _ in 0..3 {
+        world.step();
+        assert_eq!(tangents(&world), before);
+    }
+}

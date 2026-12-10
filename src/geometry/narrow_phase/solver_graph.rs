@@ -133,6 +133,41 @@ impl NarrowPhase {
         colliders: &ColliderSet,
         multibody_joints: &MultibodyJointSet,
     ) {
+        // The maintenance rewrites the members' derived manifold data (bucket position, solver
+        // ids, color), most often with identical values: only the pairs it changed are stamped.
+        let mut changed = Vec::new();
+        let track = self.contact_graph.graph.edge_stamps.is_enabled();
+        self.maintain_solver_contact_graph_untracked(
+            islands,
+            bodies,
+            colliders,
+            multibody_joints,
+            track.then_some(&mut changed),
+        );
+        self.contact_graph.graph.mark_edges(&changed);
+    }
+
+    /// Stamps the solver-graph members as written: the solver writes their impulses back.
+    pub(crate) fn mark_solver_contacts_written(&mut self) {
+        if self.contact_graph.graph.edge_stamps.is_enabled() {
+            let graph = &mut self.contact_graph.graph;
+            for c in self.solver_contact_graph.raw_buckets().iter().flatten() {
+                if !c.is_padding() {
+                    graph.edge_stamps.mark(c.edge as usize);
+                }
+            }
+        }
+    }
+
+    /// `changed`: if given, receives the edges whose derived manifold data was changed.
+    fn maintain_solver_contact_graph_untracked(
+        &mut self,
+        islands: &IslandManager,
+        bodies: &RigidBodySet,
+        colliders: &ColliderSet,
+        multibody_joints: &MultibodyJointSet,
+        mut changed: Option<&mut Vec<u32>>,
+    ) {
         let epoch = islands.active_set_epoch;
         let mb_epoch = multibody_joints.topology_epoch;
         let full_rebuild = !self.solver_graph_valid
@@ -222,52 +257,75 @@ impl NarrowPhase {
 
                 // Pass 2: scatter the refs at their exact offsets and stamp the manifolds
                 // (graph_pos, solver-body ids, color); layout identical to the serial walk's.
-                bases
-                    .into_par_iter()
-                    .enumerate()
-                    .for_each(|(c, mut cursors)| {
-                        for edge in (c * CHUNK)..((c + 1) * CHUNK).min(num_edges) {
-                            let hint = hints.get(edge).copied().unwrap_or(0);
-                            // SAFETY: each edge (and thus each manifold and each
-                            //         precomputed bucket range) is written by exactly
-                            //         one chunk.
-                            unsafe {
-                                let pair: *mut ContactPair =
-                                    &mut (*edges_ptr_sync.0.add(edge)).weight;
-                                let sm = (*pair).solver_manifolds_mut();
-                                let sm_ptr = sm.as_mut_ptr();
-                                Self::for_each_desired_manifold(
-                                    edges_ptr_sync.0,
-                                    bqi,
-                                    hint,
-                                    edge as u32,
-                                    has_multibodies,
-                                    multibody_joints,
-                                    |ordinal, desired| {
-                                        let mdata: *mut ContactManifoldData =
-                                            &mut (*sm_ptr.add(ordinal as usize)).data;
-                                        match desired {
-                                            Some((bucket, solver_body_ids, color)) => {
-                                                let local = cursors[bucket as usize];
-                                                cursors[bucket as usize] += 1;
-                                                *bucket_ptrs[bucket as usize].add(local as usize) =
-                                                    ContactRef {
-                                                        edge: edge as u32,
-                                                        manifold: ordinal,
-                                                    };
-                                                (*mdata).graph_pos = GraphPos::new(bucket, local);
-                                                (*mdata).solver_body_ids = solver_body_ids;
-                                                (*mdata).solver_color = color;
-                                            }
-                                            None => {
-                                                (*mdata).graph_pos = GraphPos::NONE;
-                                            }
+                let track = changed.is_some();
+                let scatter = |(c, mut cursors): (usize, Vec<u32>)| {
+                    let mut chunk_changed = Vec::new();
+                    for edge in (c * CHUNK)..((c + 1) * CHUNK).min(num_edges) {
+                        let hint = hints.get(edge).copied().unwrap_or(0);
+                        // SAFETY: each edge (and thus each manifold and each
+                        //         precomputed bucket range) is written by exactly
+                        //         one chunk.
+                        unsafe {
+                            let pair: *mut ContactPair = &mut (*edges_ptr_sync.0.add(edge)).weight;
+                            let sm = (*pair).solver_manifolds_mut();
+                            let sm_ptr = sm.as_mut_ptr();
+                            Self::for_each_desired_manifold(
+                                edges_ptr_sync.0,
+                                bqi,
+                                hint,
+                                edge as u32,
+                                has_multibodies,
+                                multibody_joints,
+                                |ordinal, desired| {
+                                    let mdata: *mut ContactManifoldData =
+                                        &mut (*sm_ptr.add(ordinal as usize)).data;
+                                    let old = (
+                                        (*mdata).graph_pos,
+                                        (*mdata).solver_body_ids,
+                                        (*mdata).solver_color,
+                                    );
+                                    match desired {
+                                        Some((bucket, solver_body_ids, color)) => {
+                                            let local = cursors[bucket as usize];
+                                            cursors[bucket as usize] += 1;
+                                            *bucket_ptrs[bucket as usize].add(local as usize) =
+                                                ContactRef {
+                                                    edge: edge as u32,
+                                                    manifold: ordinal,
+                                                };
+                                            (*mdata).graph_pos = GraphPos::new(bucket, local);
+                                            (*mdata).solver_body_ids = solver_body_ids;
+                                            (*mdata).solver_color = color;
                                         }
-                                    },
-                                );
-                            }
+                                        None => {
+                                            (*mdata).graph_pos = GraphPos::NONE;
+                                        }
+                                    }
+                                    let new = (
+                                        (*mdata).graph_pos,
+                                        (*mdata).solver_body_ids,
+                                        (*mdata).solver_color,
+                                    );
+                                    if track
+                                        && old != new
+                                        && chunk_changed.last() != Some(&(edge as u32))
+                                    {
+                                        chunk_changed.push(edge as u32);
+                                    }
+                                },
+                            );
                         }
+                    }
+                    chunk_changed
+                };
+                if let Some(changed) = changed.as_deref_mut() {
+                    let chunks: Vec<_> = bases.into_par_iter().enumerate().map(scatter).collect();
+                    changed.extend(chunks.into_iter().flatten());
+                } else {
+                    bases.into_par_iter().enumerate().for_each(|chunk| {
+                        scatter(chunk);
                     });
+                }
             }
 
             #[cfg(not(feature = "parallel"))]
@@ -287,6 +345,7 @@ impl NarrowPhase {
                             true,
                             has_multibodies,
                             multibody_joints,
+                            changed.as_deref_mut(),
                         )
                     };
                 }
@@ -313,6 +372,7 @@ impl NarrowPhase {
                         false,
                         has_multibodies,
                         multibody_joints,
+                        changed.as_deref_mut(),
                     )
                 };
             }
@@ -469,6 +529,7 @@ impl NarrowPhase {
         let inv_dt = crate::utils::inv(dt);
         for i in 0..self.force_event_pairs.len() {
             let edge = self.force_event_pairs[i] as usize;
+            self.contact_graph.graph.mark_edge(edge);
             let pair = &mut self.contact_graph.graph.edges[edge].weight;
             let threshold = |h| {
                 colliders
@@ -584,8 +645,18 @@ impl NarrowPhase {
         full: bool,
         has_multibodies: bool,
         multibody_joints: &MultibodyJointSet,
+        mut changed: Option<&mut Vec<u32>>,
     ) {
         use crate::geometry::contact_pair::{SOLVER_COLOR_OVERFLOW, SOLVER_COLOR_UNCOLORED};
+
+        // Reports the pairs whose derived manifold data this call changes (once each).
+        let mut report = |edge: u32| {
+            if let Some(changed) = changed.as_deref_mut() {
+                if changed.last() != Some(&edge) {
+                    changed.push(edge);
+                }
+            }
+        };
 
         // First gate of the solver selection. Honoring the hint (not the live
         // body/manifold state) keeps the graph exactly in step with the selection across
@@ -646,6 +717,13 @@ impl NarrowPhase {
                 edge,
                 manifold: ordinal as u32,
             };
+            let old = unsafe {
+                (
+                    (*mdata).graph_pos,
+                    (*mdata).solver_body_ids,
+                    (*mdata).solver_color,
+                )
+            };
             match desired {
                 Some((color, solver_body_ids, is_generic)) => {
                     unsafe {
@@ -659,7 +737,11 @@ impl NarrowPhase {
                     };
                     if full || !current.is_some() || current.bucket() != target_bucket {
                         if !full && current.is_some() {
-                            unsafe { Self::remove_and_fixup(graph, edges_ptr, current) };
+                            if let Some(moved) =
+                                unsafe { Self::remove_and_fixup(graph, edges_ptr, current) }
+                            {
+                                report(moved);
+                            }
                         }
                         let pos = if is_generic {
                             graph.insert_generic(contact)
@@ -674,10 +756,24 @@ impl NarrowPhase {
                     if full {
                         unsafe { (*mdata).graph_pos = GraphPos::NONE };
                     } else if current.is_some() {
-                        unsafe { Self::remove_and_fixup(graph, edges_ptr, current) };
+                        if let Some(moved) =
+                            unsafe { Self::remove_and_fixup(graph, edges_ptr, current) }
+                        {
+                            report(moved);
+                        }
                         unsafe { (*mdata).graph_pos = GraphPos::NONE };
                     }
                 }
+            }
+            let new = unsafe {
+                (
+                    (*mdata).graph_pos,
+                    (*mdata).solver_body_ids,
+                    (*mdata).solver_color,
+                )
+            };
+            if old != new {
+                report(edge);
             }
         }
     }
@@ -689,13 +785,13 @@ impl NarrowPhase {
         graph: &mut SolverContactGraph,
         edges_ptr: *mut crate::data::graph::Edge<ContactPair>,
         pos: GraphPos,
-    ) {
-        if let Some(moved) = graph.remove(pos) {
-            let pair = unsafe { &mut (*edges_ptr.add(moved.edge as usize)).weight };
-            pair.solver_manifolds_mut()[moved.manifold as usize]
-                .data
-                .graph_pos = pos;
-        }
+    ) -> Option<u32> {
+        let moved = graph.remove(pos)?;
+        let pair = unsafe { &mut (*edges_ptr.add(moved.edge as usize)).weight };
+        pair.solver_manifolds_mut()[moved.manifold as usize]
+            .data
+            .graph_pos = pos;
+        Some(moved.edge)
     }
 
     /// Debug-only: proves the (possibly cached) body qualification table equals

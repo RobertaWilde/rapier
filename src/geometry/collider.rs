@@ -62,11 +62,135 @@ pub struct Collider {
     /// Reference to the soft body associated to this collider's shape if it is deformable; the soft
     /// body keeps its mesh (automatic skinning, tearing) and syncs it into the shape each frame.
     pub(crate) deformable_mesh_ref: Option<crate::dynamics::SoftMeshRef>,
+    /// A process-wide unique id of the shape's current content, renewed by every shape write,
+    /// so snapshot deltas can tell a shape changed without holding it. Not part of the state.
+    #[cfg(feature = "serde-serialize")]
+    #[serde(skip, default = "next_shape_revision")]
+    pub(crate) shape_revision: u64,
     /// User-defined data associated to this collider.
     pub user_data: u128,
 }
 
+/// Serialization mirror of [`Collider`] with the shape replaced by an index into the
+/// deduplicated shape table of `ColliderSet`'s serialization (see `interned_colliders`
+/// in `collider_set.rs`).
+///
+/// Both conversions destructure `Collider` exhaustively, so adding a field to
+/// `Collider` fails to compile here until the mirror is updated.
+#[cfg(feature = "serde-serialize")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct InternedCollider {
+    coll_type: ColliderType,
+    shape: u32,
+    mprops: ColliderMassProps,
+    changes: ColliderChanges,
+    parent: Option<ColliderParent>,
+    pos: ColliderPosition,
+    material: ColliderMaterial,
+    flags: ColliderFlags,
+    contact_skin: Real,
+    contact_force_event_threshold: Real,
+    deformable_mesh_ref: Option<crate::dynamics::SoftMeshRef>,
+    user_data: u128,
+}
+
+#[cfg(feature = "serde-serialize")]
+impl InternedCollider {
+    pub(crate) fn from_collider(collider: &Collider, shape_id: u32) -> Self {
+        let Collider {
+            coll_type,
+            shape: _,
+            mprops,
+            changes,
+            parent,
+            pos,
+            material,
+            flags,
+            contact_skin,
+            contact_force_event_threshold,
+            deformable_mesh_ref,
+            shape_revision: _,
+            user_data,
+        } = collider;
+        Self {
+            coll_type: *coll_type,
+            shape: shape_id,
+            mprops: mprops.clone(),
+            changes: *changes,
+            parent: *parent,
+            pos: *pos,
+            material: *material,
+            flags: *flags,
+            contact_skin: *contact_skin,
+            contact_force_event_threshold: *contact_force_event_threshold,
+            deformable_mesh_ref: *deformable_mesh_ref,
+            user_data: *user_data,
+        }
+    }
+
+    pub(crate) fn shape_id(&self) -> u32 {
+        self.shape
+    }
+
+    pub(crate) fn into_collider(self, shape: ColliderShape) -> Collider {
+        let Self {
+            coll_type,
+            shape: _,
+            mprops,
+            changes,
+            parent,
+            pos,
+            material,
+            flags,
+            contact_skin,
+            contact_force_event_threshold,
+            deformable_mesh_ref,
+            user_data,
+        } = self;
+        Collider {
+            coll_type,
+            shape,
+            mprops,
+            changes,
+            parent,
+            pos,
+            material,
+            flags,
+            contact_skin,
+            contact_force_event_threshold,
+            deformable_mesh_ref,
+            shape_revision: next_shape_revision(),
+            user_data,
+        }
+    }
+}
+
+/// A fresh value for [`Collider::shape_revision`].
+#[cfg(all(feature = "serde-serialize", target_has_atomic = "64"))]
+pub(crate) fn next_shape_revision() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A fresh value for [`Collider::shape_revision`] (wrapping after 2^32 shape writes on targets
+/// without 64-bit atomics).
+#[cfg(all(feature = "serde-serialize", not(target_has_atomic = "64")))]
+pub(crate) fn next_shape_revision() -> u64 {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed) as u64
+}
+
 impl Collider {
+    #[inline]
+    fn renew_shape_revision(&mut self) {
+        #[cfg(feature = "serde-serialize")]
+        {
+            self.shape_revision = next_shape_revision();
+        }
+    }
+
     pub(crate) fn reset_internal_references(&mut self) {
         self.changes = ColliderChanges::all();
         self.deformable_mesh_ref = None;
@@ -95,6 +219,7 @@ impl Collider {
     /// Deforms the shape of a soft-body surface collider in place through `f` without
     /// invalidating the narrow-phase pair workspaces (its topology and identity are unchanged).
     pub(crate) fn deform_shape(&mut self, f: impl FnOnce(&mut dyn Shape)) {
+        self.renew_shape_revision();
         f(self.shape.make_mut());
         self.changes.insert(ColliderChanges::DEFORMED);
     }
@@ -103,6 +228,7 @@ impl Collider {
     /// deformation: no narrow-phase pair workspace invalidation, no wake-up.
     pub(crate) fn replace_deformed_shape(&mut self, shape: SharedShape) {
         self.shape = shape;
+        self.renew_shape_revision();
         self.changes.insert(ColliderChanges::DEFORMED);
     }
 
@@ -181,6 +307,8 @@ impl Collider {
             user_data,
             contact_skin,
             deformable_mesh_ref: _soft_mesh, // The soft-body markers belong to the collider's identity.
+            #[cfg(feature = "serde-serialize")]
+                shape_revision: _,
         } = other;
 
         if self.parent.is_none() {
@@ -189,6 +317,7 @@ impl Collider {
 
         self.coll_type = *coll_type;
         self.shape = shape.clone();
+        self.renew_shape_revision();
         self.mprops = mprops.clone();
         self.material = *material;
         self.contact_force_event_threshold = *contact_force_event_threshold;
@@ -574,6 +703,7 @@ impl Collider {
     /// shape that you can modify.
     pub fn shape_mut(&mut self) -> &mut dyn Shape {
         self.changes.insert(ColliderChanges::SHAPE);
+        self.renew_shape_revision();
         self.shape.make_mut()
     }
 
@@ -581,6 +711,7 @@ impl Collider {
     pub fn set_shape(&mut self, shape: SharedShape) {
         self.changes.insert(ColliderChanges::SHAPE);
         self.shape = shape;
+        self.renew_shape_revision();
     }
 
     /// Returns the shape as a `SharedShape` (reference-counted shape).
@@ -1515,6 +1646,8 @@ impl ColliderBuilder {
             contact_force_event_threshold: self.contact_force_event_threshold,
             contact_skin: self.contact_skin,
             deformable_mesh_ref: None,
+            #[cfg(feature = "serde-serialize")]
+            shape_revision: next_shape_revision(),
             user_data: self.user_data,
         }
     }

@@ -277,7 +277,8 @@ impl PhysicsPipeline {
                     let mut chunk_bid = None;
                     let mut observations = Vec::new();
                     for handle in chunk {
-                        let rb = bodies.index_mut_internal(*handle);
+                        // Unstamped: see the position update's parallel loop.
+                        let rb = bodies.index_mut_unstamped(*handle);
                         IslandManager::update_body_energy(rb, soft_bodies, dt, length_unit);
                         let effective_mass = rb.mprops.effective_mass();
                         rb.forces
@@ -403,6 +404,7 @@ impl PhysicsPipeline {
                 colliders,
                 unsafe { contact_color_masks.as_slice() },
             );
+            Self::stamp_solver_writes(impulse_joints, &self.joint_constraint_indices, narrow_phase);
             // The soft-body surface contacts live outside the solver contact graph: write their
             // impulses back to the manifolds (contact-force events, warm start) here.
             self.staged_solver

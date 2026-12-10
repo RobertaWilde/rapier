@@ -12,6 +12,7 @@ use parry::utils::hashmap::HashMap;
 /// Deferred island-connectivity event emitted by [`SoftBodySet`] on insertion, removal and
 /// attachment changes, drained at the start of the next step.
 #[derive(Copy, Clone, Debug)]
+#[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
 pub(crate) struct SoftBodyIslandEvent {
     /// The soft body whose attachment links must be updated (relinked if it still exists,
     /// unlinked otherwise).
@@ -27,7 +28,6 @@ pub struct SoftBodySet {
     pub(crate) bodies: Arena<SoftBody>,
     /// Island-connectivity events (soft body inserted/removed, attachments changed), drained at
     /// the start of the next timestep.
-    #[cfg_attr(feature = "serde-serialize", serde(skip))]
     pub(crate) island_events: Vec<SoftBodyIslandEvent>,
     /// The soft bodies attached to each rigid body, with the attachment's index (rebuilt when
     /// attachments change; the island manager's adjacency).
@@ -37,6 +37,9 @@ pub struct SoftBodySet {
     /// was deserialized).
     #[cfg_attr(feature = "serde-serialize", serde(skip, default = "default_true"))]
     pub(super) attached_to_stale: bool,
+    #[cfg(feature = "serde-serialize")]
+    #[serde(skip)]
+    change_tracker: crate::data::delta::ChangeTracker,
 }
 
 #[cfg(feature = "serde-serialize")]
@@ -103,5 +106,58 @@ impl core::ops::Index<SoftBodyHandle> for SoftBodySet {
 impl core::ops::IndexMut<SoftBodyHandle> for SoftBodySet {
     fn index_mut(&mut self, index: SoftBodyHandle) -> &mut SoftBody {
         &mut self.bodies[index.0]
+    }
+}
+
+#[cfg(feature = "serde-serialize")]
+mod snapshot_delta {
+    use super::*;
+    use crate::data::arena::ArenaDelta;
+    use crate::data::delta::{ChangeTracker, DeltaComponent, DeltaError};
+
+    /// The content of a [`SoftBodySet`] delta.
+    #[doc(hidden)]
+    #[derive(Clone, Serialize, Deserialize)]
+    pub struct SoftBodySetDelta {
+        bodies: ArenaDelta<SoftBody>,
+        island_events: Vec<SoftBodyIslandEvent>,
+    }
+
+    impl DeltaComponent for SoftBodySet {
+        type Payload = SoftBodySetDelta;
+
+        fn change_tracker_mut(&mut self) -> &mut ChangeTracker {
+            &mut self.change_tracker
+        }
+
+        fn change_tracker(&self) -> &ChangeTracker {
+            &self.change_tracker
+        }
+
+        fn set_stamp_tick(&mut self, now: u32) {
+            self.bodies.stamps.set_now(now);
+        }
+
+        fn collect_delta(&self, since: Option<u32>) -> SoftBodySetDelta {
+            // Exhaustive: a field added later must be classified here (sent by deltas, or not state).
+            let SoftBodySet {
+                bodies: _,
+                island_events: _,
+                attached_to: _,
+                attached_to_stale: _,
+                change_tracker: _,
+            } = self;
+            SoftBodySetDelta {
+                bodies: self.bodies.collect_delta(since),
+                island_events: self.island_events.clone(),
+            }
+        }
+
+        fn apply_delta_payload(&mut self, delta: SoftBodySetDelta) -> Result<(), DeltaError> {
+            self.bodies.apply_delta(delta.bodies)?;
+            self.island_events = delta.island_events;
+            self.attached_to_stale = true;
+            Ok(())
+        }
     }
 }

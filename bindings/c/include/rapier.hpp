@@ -11,10 +11,25 @@
 
 /** Optional C++ ownership helpers. @ingroup cpp */
 namespace rapier {
-/** Throw std::runtime_error with LastError when status is not OK. */
+/** A std::runtime_error carrying LastError and the failing status code. */
+class Error : public std::runtime_error {
+  public:
+    /** Capture the status and its LastError diagnostic. */
+    Error(RAPIER_TYPE(Status) status, const char *message)
+        : std::runtime_error(message), status_(status) {}
+    /** The failing status, e.g. BASELINE_MISMATCH or DELTA_INCONSISTENT. */
+    RAPIER_TYPE(Status) status() const noexcept {
+        return status_;
+    }
+
+  private:
+    RAPIER_TYPE(Status) status_;
+};
+
+/** Throw rapier::Error with LastError when status is not OK. */
 inline void check(RAPIER_TYPE(Status) status) {
     if (status != RAPIER_CONST(OK)) {
-        throw std::runtime_error(std::string(RAPIER_FN(LastError)()));
+        throw Error(status, RAPIER_FN(LastError)());
     }
 }
 
@@ -35,8 +50,20 @@ using World = Owner<RAPIER_TYPE(World), RAPIER_FN(FreeWorld)>;
 using Shape = Owner<RAPIER_TYPE(SharedShape), RAPIER_FN(FreeSharedShape)>;
 /** Own a native EventCollector using its matching Free function. */
 using EventCollector = Owner<RAPIER_TYPE(EventCollector), RAPIER_FN(FreeEventCollector)>;
-/** Own a native Snapshot using its matching Free function. */
-using Snapshot = Owner<RAPIER_TYPE(Bytes), RAPIER_FN(FreeBytes)>;
+/** Own native Bytes (a snapshot, delta, or tick) using FreeBytes. */
+using Bytes = Owner<RAPIER_TYPE(Bytes), RAPIER_FN(FreeBytes)>;
+/** Own the Bytes of a SerializeWorld snapshot. */
+using Snapshot = Bytes;
+/** Own both byte buffers of a SerializeWorldDelta result; both are empty after a failure. */
+struct WorldDelta {
+    /** Owned delta bytes for ApplyWorldDelta. */
+    Bytes delta;
+    /** Owned bytes of the tick a receiver reaches once it applied the delta. */
+    Bytes tick;
+    /** Take ownership of both buffers of a native result. */
+    explicit WorldDelta(RAPIER_TYPE(WorldDelta) value) noexcept
+        : delta(value.delta), tick(value.tick) {}
+};
 
 /** Own a native SoftBodyTearEvent using its matching Free function. */
 using SoftBodyTearEvent = Owner<RAPIER_TYPE(SoftBodyTearEvent), RAPIER_FN(FreeSoftBodyTearEvent)>;
@@ -109,6 +136,66 @@ inline World make_world() {
     RAPIER_TYPE(World) *value = RAPIER_FN(NewWorld)();
     check(RAPIER_FN(LastStatus)());
     return World(value);
+}
+
+/** Return owned bytes of the world's current change tick (see ChangeTick); throw on failure. */
+inline Bytes change_tick(RAPIER_TYPE(World) *world) {
+    Bytes tick(RAPIER_FN(ChangeTick)(world));
+    check(RAPIER_FN(LastStatus)());
+    return tick;
+}
+
+/** Declare the world's delta baseline from received tick bytes; throw on failure. */
+inline void set_delta_baseline(RAPIER_TYPE(World) *world, const uint8_t *tick, size_t count) {
+    check(RAPIER_FN(SetDeltaBaseline)(world, tick, count));
+}
+
+/** Borrow the byte array of owned bytes until they are released; throw on failure. */
+inline RAPIER_TYPE(ByteView) bytes_view(const Bytes &bytes) {
+    RAPIER_TYPE(ByteView) view = RAPIER_FN(Bytes_Data)(bytes.get());
+    check(RAPIER_FN(LastStatus)());
+    return view;
+}
+
+/** Declare the world's delta baseline from owned tick bytes; throw on failure. */
+inline void set_delta_baseline(RAPIER_TYPE(World) *world, const Bytes &tick) {
+    RAPIER_TYPE(ByteView) view = bytes_view(tick);
+    set_delta_baseline(world, view.data, view.count);
+}
+
+/** Return the changes since received tick bytes (a zero count: a full delta); throw on failure. */
+inline WorldDelta serialize_world_delta(RAPIER_TYPE(World) *world, const uint8_t *since,
+                                        size_t count) {
+    WorldDelta delta(RAPIER_FN(SerializeWorldDelta)(world, since, count));
+    check(RAPIER_FN(LastStatus)());
+    return delta;
+}
+
+/** Return a full delta of the world; throw on failure. */
+inline WorldDelta serialize_world_delta(RAPIER_TYPE(World) *world) {
+    return serialize_world_delta(world, nullptr, 0);
+}
+
+/** Return the changes since owned tick bytes (empty bytes: a full delta); throw on failure. */
+inline WorldDelta serialize_world_delta(RAPIER_TYPE(World) *world, const Bytes &since) {
+    if (!since) {
+        return serialize_world_delta(world);
+    }
+    RAPIER_TYPE(ByteView) view = bytes_view(since);
+    return serialize_world_delta(world, view.data, view.count);
+}
+
+/** Apply received delta bytes and return the tick bytes to acknowledge; throw on failure. */
+inline Bytes apply_world_delta(RAPIER_TYPE(World) *world, const uint8_t *data, size_t count) {
+    Bytes tick(RAPIER_FN(ApplyWorldDelta)(world, data, count));
+    check(RAPIER_FN(LastStatus)());
+    return tick;
+}
+
+/** Apply owned delta bytes and return the tick bytes to acknowledge; throw on failure. */
+inline Bytes apply_world_delta(RAPIER_TYPE(World) *world, const Bytes &delta) {
+    RAPIER_TYPE(ByteView) view = bytes_view(delta);
+    return apply_world_delta(world, view.data, view.count);
 }
 } // namespace rapier
 #endif

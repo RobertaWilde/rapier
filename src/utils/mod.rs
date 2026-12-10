@@ -3,6 +3,8 @@
 #[cfg(not(target_arch = "spirv"))]
 mod angular_inertia_ops;
 mod component_mul;
+#[cfg(feature = "serde-serialize")]
+pub(crate) mod content_hash;
 mod copysign;
 mod cross_product;
 mod cross_product_matrix;
@@ -363,6 +365,19 @@ pub mod serde {
         serde::Serialize::serialize(&container, s)
     }
 
+    /// Deserializes a set from a `Vec<K>`.
+    pub fn deserialize_from_vec<
+        'de,
+        D: serde::Deserializer<'de>,
+        T: FromIterator<K>,
+        K: Deserialize<'de>,
+    >(
+        d: D,
+    ) -> Result<T, D::Error> {
+        let container: Vec<K> = serde::Deserialize::deserialize(d)?;
+        Ok(container.into_iter().collect())
+    }
+
     /// Deserializes from a `Vec<(K, V)>`.
     ///
     /// Useful for [`std::collections::HashMap`] with a non-string key,
@@ -410,4 +425,18 @@ pub mod serde {
             assert_eq!(&p, &s);
         }
     }
+}
+
+/// Whether two poses are equal bit for bit (unlike `==`, distinguishes `0.0` from `-0.0`).
+#[cfg(feature = "serde-serialize")]
+pub(crate) fn pose_bits_eq(a: &crate::math::Pose, b: &crate::math::Pose) -> bool {
+    let bits = |p: &crate::math::Pose| {
+        let (t, q) = (p.translation, p.rotation);
+        #[cfg(feature = "dim3")]
+        let r = [q.x, q.y, q.z, q.w];
+        #[cfg(feature = "dim2")]
+        let r = [q.re, q.im];
+        (t.to_array().map(|x| x.to_bits()), r.map(|x| x.to_bits()))
+    };
+    bits(a) == bits(b)
 }
