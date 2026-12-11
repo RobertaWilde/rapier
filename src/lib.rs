@@ -150,6 +150,7 @@ pub mod counters;
 pub mod data;
 pub mod dynamics;
 pub mod geometry;
+pub mod network_rollback;
 pub mod pipeline;
 pub mod utils;
 

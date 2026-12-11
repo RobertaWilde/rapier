@@ -1,0 +1,13 @@
+{
+  "budget_ns": 2000000,
+  "budget_violations": 0,
+  "max_budget_passed": true,
+  "max_ns": 47882,
+  "p50_ns": 19801,
+  "p99_budget_passed": true,
+  "p99_ns": 46621,
+  "replay_steps_per_rollback": 8,
+  "samples": 120,
+  "scenario": "repeated_real_rapier_rollback_timing",
+  "strict_asserted": true
+}

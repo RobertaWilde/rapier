@@ -1,0 +1,87 @@
+warning: patch `puffin_egui v0.29.0 (https://github.com/tedsteen/puffin.git?rev=11771ebe00fd257aedbb545df3339ad597b1cc34#11771ebe)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.09s
+     Running unittests ../../src/lib.rs (target/debug/deps/rapier3d-84c70831c6152bf0)
+
+running 9 tests
+test network_rollback::tests::codec_round_trips_valid_packet ... ok
+test network_rollback::tests::collision_epoch_and_impossible_teleport_are_rejected ... ok
+test network_rollback::tests::duplicate_and_stale_sequences_do_not_rollback_twice ... ok
+test network_rollback::tests::malformed_packets_are_rejected ... ok
+test network_rollback::tests::rollback_restores_target_and_replays_bounded_inputs ... ok
+test network_rollback::tests::shared_inbox_decodes_concurrent_producers_without_race ... ok
+test network_rollback::tests::stale_and_too_large_rollbacks_are_ignored_without_backend_use ... ok
+test network_rollback::tests::timing_metric_flags_budget_violation ... ok
+test network_rollback::tests::two_hour_session_keeps_ring_and_counters_bounded ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 81 filtered out; finished in 0.03s
+
+warning: patch `puffin_egui v0.29.0 (https://github.com/tedsteen/puffin.git?rev=11771ebe00fd257aedbb545df3339ad597b1cc34#11771ebe)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.08s
+     Running tests/network_prediction_rollback.rs (target/debug/deps/network_prediction_rollback-021570cdfd3ef921)
+
+running 4 tests
+test anomalous_packets_are_ignored_without_changing_rapier_state ... ok
+test concurrent_network_ingress_and_frame_rollbacks_have_no_race ... ok
+test repeated_real_rapier_rollbacks_meet_2ms_budget_gate ... ok
+test rollback_restores_full_physics_state_and_matches_reference_replay ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+warning: patch `puffin_egui v0.29.0 (https://github.com/tedsteen/puffin.git?rev=11771ebe00fd257aedbb545df3339ad597b1cc34#11771ebe)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.09s
+     Running tests/network_prediction_rollback.rs (target/debug/deps/network_prediction_rollback-5d70d6a5c024ce2d)
+
+running 4 tests
+test anomalous_packets_are_ignored_without_changing_rapier_state ... ok
+test concurrent_network_ingress_and_frame_rollbacks_have_no_race ... ok
+test repeated_real_rapier_rollbacks_meet_2ms_budget_gate ... ok
+test rollback_restores_full_physics_state_and_matches_reference_replay ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+warning: patch `puffin_egui v0.29.0 (https://github.com/tedsteen/puffin.git?rev=11771ebe00fd257aedbb545df3339ad597b1cc34#11771ebe)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+    Finished `dev` profile [optimized + debuginfo] target(s) in 0.11s
+warning: patch `puffin_egui v0.29.0 (https://github.com/tedsteen/puffin.git?rev=11771ebe00fd257aedbb545df3339ad597b1cc34#11771ebe)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+    Finished `dev` profile [optimized + debuginfo] target(s) in 0.09s
+warning: patch `puffin_egui v0.29.0 (https://github.com/tedsteen/puffin.git?rev=11771ebe00fd257aedbb545df3339ad597b1cc34#11771ebe)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.11s
+     Running unittests ../../src/lib.rs (target/debug/deps/rapier3d_f64-aa8705b531b7c157)
+
+running 9 tests
+test network_rollback::tests::codec_round_trips_valid_packet ... ok
+test network_rollback::tests::collision_epoch_and_impossible_teleport_are_rejected ... ok
+test network_rollback::tests::duplicate_and_stale_sequences_do_not_rollback_twice ... ok
+test network_rollback::tests::malformed_packets_are_rejected ... ok
+test network_rollback::tests::rollback_restores_target_and_replays_bounded_inputs ... ok
+test network_rollback::tests::shared_inbox_decodes_concurrent_producers_without_race ... ok
+test network_rollback::tests::stale_and_too_large_rollbacks_are_ignored_without_backend_use ... ok
+test network_rollback::tests::timing_metric_flags_budget_violation ... ok
+test network_rollback::tests::two_hour_session_keeps_ring_and_counters_bounded ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 75 filtered out; finished in 0.04s
+
+network rollback verification passed

@@ -1,0 +1,18 @@
+{
+  "applied_rollbacks": 6,
+  "decoded_packets": 960,
+  "epoch_mismatches": 26,
+  "final_position": [
+    -0.7462307214736938,
+    0.49993109703063965,
+    0.0
+  ],
+  "frames": 180,
+  "history_capacity": 256,
+  "history_len": 181,
+  "ignored_packets": 960,
+  "malformed_packets": 480,
+  "producer_threads": 6,
+  "quarantine_empty": true,
+  "scenario": "concurrent_inbox_and_prediction_rollback"
+}

@@ -1,0 +1,25 @@
+{
+  "budget_ms": 2.0,
+  "budget_passed": true,
+  "contact_manifold_present": true,
+  "current_tick": 30,
+  "final_position": [
+    -0.7466703653335571,
+    0.49993112683296204,
+    0.0
+  ],
+  "max_state_error_tolerance": 0.002,
+  "quarantine_empty": true,
+  "reference_position": [
+    -0.7466703653335571,
+    0.4999311566352844,
+    0.0
+  ],
+  "replay_steps": 6,
+  "right_edge": -0.24667036533355713,
+  "rollback_ms": 0.02522,
+  "rollback_ns": 25220,
+  "scenario": "full_state_rollback_reference_replay",
+  "target_tick": 24,
+  "wall_left_face_x": -0.25
+}
