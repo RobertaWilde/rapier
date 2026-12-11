@@ -1,0 +1,15 @@
+warning: patch `puffin_egui v0.29.0 (https://github.com/tedsteen/puffin.git?rev=11771ebe00fd257aedbb545df3339ad597b1cc34#11771ebe)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+   Compiling rapier3d v0.36.1 (/home/dev/feedback/uid82144/crates/rapier3d)
+    Finished `test` profile [optimized + debuginfo] target(s) in 4.79s
+     Running tests/streaming_network_sync.rs (target/debug/deps/streaming_network_sync-ba336403636e277d)
+
+running 2 tests
+test concurrent_streaming_and_sync_keep_position_and_contacts_consistent ... ok
+test two_hour_network_session_has_no_sequence_drift ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

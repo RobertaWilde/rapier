@@ -1,0 +1,27 @@
+{
+  "accepted_network_actions": 286,
+  "active_chunks": 12,
+  "baseline_p99_ns": 26821,
+  "contact_manifold_present": true,
+  "deferred_network_actions": 1,
+  "final_player_position": [
+    11.116546630859375,
+    0.24993100762367249,
+    0.0
+  ],
+  "frames": 900,
+  "loading_p99_ns": 16480,
+  "max_player_y": 0.2552657425403595,
+  "max_work_units_per_frame": 64,
+  "memory_limit_bytes": 16777216,
+  "memory_passed": true,
+  "memory_peak_bytes": 4472,
+  "min_player_y": 0.24993100762367249,
+  "p99_limit": 1.3,
+  "p99_passed_policy": true,
+  "p99_ratio": 0.6144439058946348,
+  "quarantine_empty": true,
+  "scenario": "concurrent_streaming_network_sync",
+  "strict_timing_asserted": true,
+  "work_budget_violations": 0
+}

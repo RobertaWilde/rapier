@@ -1,0 +1,99 @@
+warning: patch `puffin_egui v0.29.0 (https://github.com/tedsteen/puffin.git?rev=11771ebe00fd257aedbb545df3339ad597b1cc34#11771ebe)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.08s
+     Running unittests ../../src/lib.rs (target/debug/deps/rapier3d-84c70831c6152bf0)
+
+running 87 tests
+test control::character_controller::test::character_controller_negative_up_axis ... ok
+test control::character_controller::test::character_controller_impulses_with_multiple_dynamic_bodies ... ok
+test data::union_find::test::union_find_components ... ok
+test dynamics::coefficient_combine_rule::test::geometric_mean_combine ... ok
+test dynamics::coefficient_combine_rule::test::geometric_mean_wins_rule_priority ... ok
+test dynamics::joint::generic_joint::test::infinite_motor_force_with_zero_dt_has_finite_impulse_bounds ... ok
+test dynamics::joint::multibody_joint::multibody::test::index_sequence_rearrange_columns ... ok
+test dynamics::joint::multibody_joint::multibody::test::index_sequence_rearrange_rows ... ok
+test dynamics::joint::multibody_joint::multibody::test::index_sequence_with_rearranged_rows_mut ... ok
+test dynamics::joint::multibody_joint::multibody::test::test_multibody_append ... ok
+test dynamics::joint::multibody_joint::multibody::test::test_multibody_insert ... ok
+test control::character_controller::test::character_controller_climb_test ... ok
+test dynamics::joint::multibody_joint::multibody_ik::test::one_link_fwd_kinematics ... ok
+test dynamics::joint::multibody_joint::multibody_regression_tests::issue_400_multibody_joint_fixed_parent_dynamic_collision ... ok
+test dynamics::joint::multibody_joint::multibody_regression_tests::issue_906_append_fixed_joint_to_fixed_multibody_root ... ok
+test dynamics::joint::multibody_joint::multibody_regression_tests::issue_379_multibody_ball_joint_respects_angular_limits ... ok
+test dynamics::joint::multibody_joint::multibody_regression_tests::issue_906_insert_multibody_joint_between_steps ... ok
+test dynamics::joint::multibody_joint::multibody::test::test_multibody_remove ... ok
+test dynamics::joint::multibody_joint::multibody_regression_tests::issue_907_body_colliding_with_multibody ... ok
+test dynamics::joint::multibody_joint::multibody_regression_tests::issue_907_contact_with_branch_off_fixed_root ... ok
+test dynamics::joint::multibody_joint::multibody_regression_tests::issue_927_remove_isolating_single_link_keeps_iter_valid ... ok
+test dynamics::joint::multibody_joint::multibody_regression_tests::joint_friction_bounds_the_joint_force ... ok
+test dynamics::joint::revolute_joint::test::test_revolute_joint_angle ... ok
+test dynamics::rigid_body_components::tests::heavy_body_under_gravity_is_not_moving_fast ... ok
+test dynamics::joint::multibody_joint::multibody_regression_tests::issue_908_remove_body_from_multibody_chain ... ok
+test dynamics::rigid_body_components::tests::test_interpolate_velocity ... ok
+test dynamics::rigid_body_components::tests::test_sleep_allows_pinned_body_with_residual_velocity ... ok
+test dynamics::rigid_body_components::tests::test_sleep_gates_position_corrections ... ok
+test dynamics::soft_body::tearing::tests::min_piece_sets_the_smallest_piece_a_tear_leaves ... ok
+test dynamics::soft_body::tearing::tests::pinned_particles_are_never_split ... ok
+test dynamics::soft_body::tearing::tests::split_chain_at_its_middle_particle ... ok
+test dynamics::soft_body::tearing::tests::seeded_components_follow_the_tear ... ok
+test dynamics::soft_body::tearing::tests::split_cloth_quad_across_its_diagonal ... ok
+test dynamics::soft_body::tearing::tests::split_tetrahedra_across_their_shared_face ... ok
+test dynamics::solver::contact_constraint::contact_constraint_element::test::inactive_tangent_slot_is_finite_noop ... ok
+test dynamics::solver::contact_constraint::contact_with_coulomb_friction::test::mixed_count_generate_matches_uniform_lanes_and_neutral_fill ... ok
+test dynamics::solver::contact_constraint::contact_with_twist_friction::test::mixed_count_generate_matches_uniform_lanes_and_neutral_fill ... ok
+test dynamics::solver::joint_constraint::joint_constraint_helper::test::recentered_angle_slope_is_one_everywhere ... ok
+test dynamics::solver::soft_constraint::soft_constraints_set::soft_constraint_plasticity::tests::inverted_cells_do_not_flow ... ok
+test dynamics::solver::soft_constraint::soft_constraints_set::soft_constraint_plasticity::tests::shear_flows_and_keeps_the_rest_volume ... ok
+test dynamics::solver::soft_constraint::soft_constraints_set::soft_constraint_plasticity::tests::total_tensile_strain_counts_the_flow ... ok
+test dynamics::solver::soft_constraint::soft_element_constraint::test::cofactor_is_the_determinant_gradient ... ok
+test dynamics::solver::soft_constraint::soft_element_constraint::test::elastic_cell_gradients_match_finite_differences ... ok
+test dynamics::solver::soft_constraint::soft_element_constraint::test::gradients_match_finite_differences ... ok
+test dynamics::solver::soft_constraint::soft_element_constraint::test::neo_hookean_gradient_and_hessian_match_finite_differences ... ok
+test dynamics::solver::soft_constraint::soft_element_constraint::test::strain_block_inverse ... ok
+test dynamics::solver::soft_constraint::soft_element_constraint::test::symmetric_eigen_handles_degenerate_matrices ... ok
+test dynamics::solver::solver_contact_graph::test::high_bucket_ids_roundtrip ... ok
+test dynamics::solver::solver_contact_graph::test::insert_remove_backref_consistency ... ok
+test dynamics::solver::solver_contact_graph::test::move_between_color_buckets ... ok
+test geometry::broad_phase_bvh::test::adaptive_change_detection_margin_smoke ... ok
+test geometry::contact_pair::tests::same_pose_never_drifts ... ok
+test geometry::narrow_phase::test::collider_set_parent_depenetration ... ok
+test geometry::narrow_phase::test::collider_set_parent_no_self_intersection ... ok
+test pipeline::collision_pipeline::tests::test_no_rigid_bodies ... ok
+test pipeline::physics_pipeline::quarantine::test::healthy_sim_never_quarantines ... ok
+test pipeline::physics_pipeline::quarantine::test::joint_partner_survives_user_set_nan_pose ... ok
+test pipeline::physics_pipeline::quarantine::test::nan_force_is_quarantined_at_end_of_step ... ok
+test pipeline::physics_pipeline::quarantine::test::nan_kinematic_target_is_quarantined ... ok
+test pipeline::physics_pipeline::quarantine::test::nan_shape_attached_collider_is_quarantined_but_body_survives ... ok
+test pipeline::physics_pipeline::quarantine::test::nan_shape_standalone_collider_is_quarantined ... ok
+test pipeline::physics_pipeline::quarantine::test::nan_spread_through_contacts_is_contained ... ok
+test pipeline::physics_pipeline::quarantine::test::quarantined_body_can_be_resurrected ... ok
+test pipeline::physics_pipeline::quarantine::test::user_set_infinite_position_is_quarantined ... ok
+test pipeline::physics_pipeline::quarantine::test::user_set_nan_linvel_is_quarantined ... ok
+test pipeline::physics_pipeline::quarantine::test::user_set_nan_position_is_quarantined ... ok
+test pipeline::physics_pipeline::test::ccd_respects_filter_contact_pair_hook ... ok
+test pipeline::physics_pipeline::test::collider_removal_before_step ... ok
+test pipeline::physics_pipeline::test::contact_force_events_follow_runtime_active_events_flips ... ok
+test pipeline::physics_pipeline::test::joint_step_delta_time_0 ... ok
+test pipeline::physics_pipeline::test::kinematic_and_fixed_contact_crash ... ok
+test pipeline::physics_pipeline::test::rigid_body_removal_before_step ... ok
+test pipeline::physics_pipeline::test::rigid_body_type_changed_dynamic_is_in_active_set ... ok
+test pipeline::physics_pipeline::test::user_force_persists_across_steps ... ok
+test pipeline::physics_pipeline::test_staged::substep_groups_partition ... ok
+test pipeline::query_pipeline::test::project_point_on_empty_pipeline_returns_none ... ok
+test dynamics::joint::multibody_joint::multibody_regression_tests::issue_927_branching_multibody_tree_steps_without_panic ... ok
+test pipeline::query_pipeline::test::project_point_respects_max_dist ... ok
+test pipeline::query_pipeline::test::project_point_with_all_colliders_filtered_returns_none ... ok
+test streaming_sync::tests::budget_rejects_new_chunk_then_eviction_makes_room ... ok
+test streaming_sync::tests::checkpoint_and_server_history_restore_reconnect ... ok
+test streaming_sync::tests::loading_is_sliced_and_memory_is_bounded ... ok
+test streaming_sync::tests::network_snapshot_waits_for_matching_collision_version ... ok
+test streaming_sync::tests::p99_gate_detects_blocking_loading_spike ... ok
+test streaming_sync::tests::two_hour_fixed_step_integration_has_no_meter_drift ... ok
+test dynamics::soft_body::tearing::tests::tears_never_split_off_a_chip ... ok
+test control::character_controller::test::character_controller_ground_detection ... ok
+
+test result: ok. 87 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+

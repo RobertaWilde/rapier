@@ -1,0 +1,29 @@
+warning: patch `puffin_egui v0.29.0 (https://github.com/tedsteen/puffin.git?rev=11771ebe00fd257aedbb545df3339ad597b1cc34#11771ebe)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+   Compiling serde_core v1.0.230
+   Compiling serde v1.0.230
+   Compiling glam v0.33.12
+   Compiling bitflags v2.13.2
+   Compiling hashbrown v0.17.2
+   Compiling serde_json v1.0.157
+   Compiling num-complex v0.4.6
+   Compiling arrayvec v0.7.9
+   Compiling serde_arrays v0.2.0
+   Compiling bincode v1.3.3
+   Compiling simba v0.10.2
+   Compiling nalgebra v0.35.0
+   Compiling glamx v0.3.1
+   Compiling parry3d v0.31.1
+   Compiling rapier3d v0.36.1 (/home/dev/feedback/uid82144/crates/rapier3d)
+    Finished `test` profile [optimized + debuginfo] target(s) in 39.95s
+     Running tests/streaming_network_sync.rs (target/debug/deps/streaming_network_sync-74d098597442d1e5)
+
+running 1 test
+test reconnect_restores_rapier_world_and_catch_up_snapshots ... reconnect report: {"checkpoint_applied_seq":60,"contact_manifold_present":true,"disconnected_position":[0.028640853241086006,0.24993106722831726,0.0],"quarantine_empty":true,"recovered_snapshots":10,"restored_active_chunks":5,"restored_position_after_60_steps":[1.2510409355163574,0.24993106722831726,0.0],"scenario":"reconnect_restore"}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.01s
+

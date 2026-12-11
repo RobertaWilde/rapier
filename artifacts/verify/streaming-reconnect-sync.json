@@ -1,0 +1,18 @@
+{
+  "checkpoint_applied_seq": 60,
+  "contact_manifold_present": true,
+  "disconnected_position": [
+    0.028640853241086006,
+    0.24993106722831726,
+    0.0
+  ],
+  "quarantine_empty": true,
+  "recovered_snapshots": 10,
+  "restored_active_chunks": 5,
+  "restored_position_after_60_steps": [
+    1.2510409355163574,
+    0.24993106722831726,
+    0.0
+  ],
+  "scenario": "reconnect_restore"
+}

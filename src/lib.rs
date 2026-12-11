@@ -151,6 +151,8 @@ pub mod data;
 pub mod dynamics;
 pub mod geometry;
 pub mod pipeline;
+#[cfg(feature = "alloc")]
+pub mod streaming_sync;
 pub mod utils;
 
 /// Elementary mathematical entities (vectors, matrices, isometries, etc).
